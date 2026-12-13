@@ -3933,27 +3933,27 @@ public:
 
 )";
 
-	if (ObjectArray::IsChunked())
+	if (Off::InSDK::ObjArray::ChunkSize > 0)
 	{
-		BasicHpp <<
+		BasicHpp << std::format(
 R"(class TUObjectArray
-{
+{{
 public:
-	static constexpr int32_t NumElementsPerChunk = 64 * 1024;
+	static constexpr int32_t NumElementsPerChunk = {};
 
 	inline int32_t Num() const
-	{
+	{{
 		return NumElements;
-	}
+	}}
 
 	inline UObject* GetByIndex(int32_t index) const
-	{
+	{{
 		FUObjectItem* Item = GetItemByIndex(index);
 		return Item ? Item->Object : nullptr;
-	}
+	}}
 
 	inline FUObjectItem* GetItemByIndex(int32_t index) const
-	{
+	{{
 		if (index < 0 || index >= NumElements)
 			return nullptr;
 		const int32_t ChunkIndex = index / NumElementsPerChunk;
@@ -3962,7 +3962,7 @@ public:
 			return nullptr;
 		FUObjectItem* Chunk = Objects[ChunkIndex];
 		return Chunk ? &Chunk[WithinChunkIndex] : nullptr;
-	}
+	}}
 
 private:
 	FUObjectItem** Objects;
@@ -3971,9 +3971,9 @@ private:
 	int32_t NumElements;
 	int32_t MaxChunks;
 	int32_t NumChunks;
-};
+}};
 
-)";
+)", Off::InSDK::ObjArray::ChunkSize);
 	}
 	else
 	{
