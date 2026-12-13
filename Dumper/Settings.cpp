@@ -9,6 +9,13 @@
 
 void Settings::InitWeakObjectPtrSettings()
 {
+	if (Settings::Internal::bIsPUBGProfile)
+	{
+		Settings::Internal::bIsWeakObjectPtrWithoutTag = false;
+		LogSuccess("\nDumper-7: bIsWeakObjectPtrWithoutTag = %d (PUBG profile)\n", Settings::Internal::bIsWeakObjectPtrWithoutTag);
+		return;
+	}
+
 	const UEStruct LoadAsset = ObjectArray::FindObjectFast<UEFunction>("LoadAsset", EClassCastFlags::Function);
 
 	if (!LoadAsset)
@@ -70,7 +77,8 @@ void Settings::InitObjectPtrPropertySettings()
 		return;
 	}
 
-	Settings::Internal::bIsObjPtrInsteadOfFieldPathProperty = ObjectPtrPropertyClass.GetDefaultObject().IsA(EClassCastFlags::FieldPathProperty);
+	const UEObject DefaultObj = ObjectPtrPropertyClass.GetDefaultObject();
+	Settings::Internal::bIsObjPtrInsteadOfFieldPathProperty = DefaultObj ? DefaultObj.IsA(EClassCastFlags::FieldPathProperty) : false;
 
 	LogInfo("\nDumper-7: bIsObjPtrInsteadOfFieldPathProperty = %d\n", Settings::Internal::bIsObjPtrInsteadOfFieldPathProperty);
 }

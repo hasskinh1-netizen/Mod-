@@ -270,6 +270,9 @@ int32 UEObject::GetIndex() const
 
 UEClass UEObject::GetClass() const
 {
+	if (!Object)
+		return UEClass(nullptr);
+
 	return UEClass(*reinterpret_cast<void**>(Object + Off::UObject::Class));
 }
 
@@ -295,7 +298,14 @@ bool UEObject::HasAnyFlags(EObjectFlags Flags) const
 
 bool UEObject::IsA(EClassCastFlags TypeFlags) const
 {
-	return (TypeFlags != EClassCastFlags::None ? GetClass().IsType(TypeFlags) : true);
+	if (!Object)
+		return false;
+
+	if (TypeFlags == EClassCastFlags::None)
+		return true;
+
+	UEClass Clss = GetClass();
+	return Clss ? Clss.IsType(TypeFlags) : false;
 }
 
 bool UEObject::IsA(UEClass Class) const
@@ -707,7 +717,7 @@ UEProperty UEStruct::FindMember(const std::string& MemberName, EClassCastFlags T
 		}
 	}
 
-	for (UEField Field = GetChild(); Field; Field = Field.GetNext())
+	for (UEField Field = GetChild(); Field && !Platform::IsBadReadPtr(Field.GetAddress()); Field = Field.GetNext())
 	{
 		if (Field.IsA(TypeFlags) && Field.GetName() == MemberName)
 		{
