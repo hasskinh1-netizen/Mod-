@@ -39,7 +39,19 @@ inline void InitSettings()
  *
  * Lifted straight from Mj0x's UEGameProfile GetNamesPtr / GetGUObjectArrayPtr
  * idiom — paste a vector of {ida_pattern, step} pairs and call. */
-static int32 FindOffsetByIDAPatterns(std::initializer_list<std::pair<const char*, int>> Patterns, const char* Label, const char* ModuleName = nullptr)
+static int32 gPUBGGNameFuncRVA = 0;
+
+static uintptr_t ResolveARM64BL(uintptr_t Addr)
+{
+	if (!Addr) return 0;
+	const uint32_t Insn = *reinterpret_cast<const uint32_t*>(Addr);
+	if ((Insn & 0xFC000000u) != 0x94000000u)
+		return 0;
+	const int32_t Imm26 = (static_cast<int32_t>(Insn) << 6) >> 6;
+	return Addr + (static_cast<intptr_t>(Imm26) << 2);
+}
+
+static int32 FindOffsetByIDAPatterns(std::initializer_list<std::pair<const char*, int>> Patterns, const char* Label, const char* ModuleName = nullptr, uintptr_t* OutHit = nullptr)
 {
 	const auto [ImageBase, ImageSize, Header, Slide] = GetImageBaseAndSize(ModuleName);
 	if (!ImageBase) { LogError("FindOffsetByIDAPatterns[%s]: module not found", Label); return 0; }
@@ -54,6 +66,7 @@ static int32 FindOffsetByIDAPatterns(std::initializer_list<std::pair<const char*
 		uintptr_t Resolved = ASMUtils::ResolveADRL(Hit + Step);
 		if (!Resolved || Resolved < ImageBase || Resolved >= (ImageBase + ImageSize)) continue;
 
+		if (OutHit) *OutHit = Hit;
 		const int32 Offset = static_cast<int32>(Resolved - ImageBase);
 		LogInfo("FindOffsetByIDAPatterns[%s]: pattern #%d hit @ +0x%lX -> 0x%X", Label, Idx, Hit - ImageBase, Offset);
 		return Offset;
@@ -75,9 +88,21 @@ bool Generator::InitEngineCore()
 		{"80 B9 ? ? ? ? ? ? ? 91 ? ? 40 F9 ? 03 80 52", 2},
 	}, "PUBG GObjects");
 
+	uintptr_t GNamesHit = 0;
 	const int32 PUBGGNamesOff = FindOffsetByIDAPatterns({
 		{"ff c3 01 91 c0 03 5f d6 ? ? ? ? ? ? ? 91 ? ? ? 94 ? ? ? 34 ff ? ? ? ? ? ? ? ? ? ? 91", 0x1c},
-	}, "PUBG GNames");
+	}, "PUBG GNames", nullptr, &GNamesHit);
+
+	if (GNamesHit != 0)
+	{
+		const auto [ImageBase, ImageSize, Header, Slide] = GetImageBaseAndSize(nullptr);
+		const uintptr_t BLTarget = ResolveARM64BL(GNamesHit + 0x10);
+		if (BLTarget && BLTarget >= ImageBase && BLTarget < (ImageBase + ImageSize))
+		{
+			gPUBGGNameFuncRVA = static_cast<int32>(BLTarget - ImageBase);
+			LogInfo("PUBG gNameaddr: RVA=0x%X (IDA=0x%lX)", gPUBGGNameFuncRVA, static_cast<uintptr_t>(0x100000000ULL + gPUBGGNameFuncRVA));
+		}
+	}
 
 	Settings::Internal::bIsPUBGProfile = (PUBGGObjectsOff != 0 || PUBGGNamesOff != 0);
 	if (Settings::Internal::bIsPUBGProfile)
@@ -1895,6 +1920,8 @@ namespace
 		Out << std::uppercase << std::hex << std::showbase;
 		Out << "gname = " << GNames << "\n";
 		Out << "gname_rva = " << GNamesRVA << "\n";
+		Out << "gNameaddr = " << (gPUBGGNameFuncRVA ? (0x100000000ULL + static_cast<uint64_t>(gPUBGGNameFuncRVA)) : 0ULL) << "\n";
+		Out << "gNameData = " << (GNamesRVA ? (0x100000000ULL + static_cast<uint64_t>(GNamesRVA)) : 0ULL) << "\n";
 		Out << "uobject = " << GObjects << "\n";
 		Out << "uobject_rva = " << GObjectsRVA << "\n";
 		Out << "gworld_rva = " << static_cast<uintptr_t>(Off::InSDK::World::GWorld) << "\n";
