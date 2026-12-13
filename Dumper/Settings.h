@@ -97,6 +97,10 @@ namespace Settings
 
 	namespace CppGenerator
 	{
+		/* Emit SDKGen / KN4CK3R-style SDK (SDK.hpp + SDK/<Prefix>Basic.hpp/.cpp + <Prefix><Pkg>_{structs,classes,parameters}.hpp + _functions.cpp)
+		 * compatible with C++14 / -fno-rtti / -fno-exceptions iOS tweak projects. */
+		constexpr bool bUseSDKGenFormat = true;
+
 		/* No prefix for files->FilePrefix = "" */
 		constexpr const char* FilePrefix = "";
 

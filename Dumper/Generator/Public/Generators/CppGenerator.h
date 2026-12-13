@@ -131,6 +131,8 @@ private:
     static void GenerateSDKHeader(StreamType& SdkHpp);
 
     static void GenerateBasicFiles(StreamType& BasicH, StreamType& BasicCpp, StreamType& AssertionsFile);
+    static void GenerateSDKGenBasicFiles(StreamType& BasicH, StreamType& BasicCpp);
+    static std::string GetEffectiveFilePrefix();
 
     /*
     * Creates the UnrealContainers.hpp file (without allocation code) for the SDK. 

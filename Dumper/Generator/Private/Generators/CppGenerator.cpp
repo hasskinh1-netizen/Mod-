@@ -75,8 +75,19 @@ std::string CppGenerator::MakeMemberStringWithoutName(const std::string& Type)
 	return '\t' + Type + ";\n";
 }
 
+std::string CppGenerator::GetEffectiveFilePrefix()
+{
+	if (Settings::CppGenerator::FilePrefix && Settings::CppGenerator::FilePrefix[0] != '\0')
+		return Settings::CppGenerator::FilePrefix;
+
+	return "";
+}
+
 std::string CppGenerator::GenerateBytePadding(const int32 Offset, const int32 PadSize, std::string&& Reason)
 {
+	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
+		return MakeMemberString("unsigned char", std::format("UnknownData_{:X}[0x{:X}]", Offset, PadSize), std::format("0x{:04X}(0x{:04X})({})", Offset, PadSize, std::move(Reason)));
+
 	return MakeMemberString("uint8", std::format("Pad_{:X}[0x{:X}]", Offset, PadSize), std::format("0x{:04X}(0x{:04X})({})", Offset, PadSize, std::move(Reason)));
 }
 
@@ -356,14 +367,19 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 		return InHeaderFunctionText;
 	}
 
-	std::string ParamStructName = Func.GetParamStructName();
+	std::string ParamStructName = CppSettings::bUseSDKGenFormat
+		? (StructName + "_" + Func.GetName() + "_Params")
+		: Func.GetParamStructName();
 
 	// Parameter struct generation for unreal-functions
-	if (!Func.IsPredefined() && Func.GetParamStructSize() > 0x0)
+	if (!Func.IsPredefined() && (CppSettings::bUseSDKGenFormat || Func.GetParamStructSize() > 0x0))
 		GenerateStruct(Func.AsStruct(), ParamFile, FunctionFile, ParamFile, AssertionFile, -1, ParamStructName);
 
+	const std::string ParamVarName = CppSettings::bUseSDKGenFormat ? "params" : "Parms";
 
-	std::string ParamVarCreationString = std::format(R"(
+	std::string ParamVarCreationString = CppSettings::bUseSDKGenFormat
+		? std::format("\n\t{} params;\n", ParamStructName)
+		: std::format(R"(
 	{}{} Parms{{}};
 )", CppSettings::ParamNamespaceName ? std::format("{}::", CppSettings::ParamNamespaceName) : "", ParamStructName);
 
@@ -394,21 +410,25 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 			OutPtrAssignments += !PInfo.bIsMoveParam ? std::format(R"(
 
 	if ({0} != nullptr)
-		*{0} = Parms.{0};)", PInfo.Name) : std::format(R"(
+		*{0} = {1}.{0};)", PInfo.Name, ParamVarName) : std::format(R"(
 
 	if ({0} != nullptr)
-		*{0} = std::move(Parms.{0});)", PInfo.Name);
+		*{0} = std::move({1}.{0});)", PInfo.Name, ParamVarName);
 			bHasOutPtrParamsToInit = true;
 		}
 		else
 		{
-			ParamAssignments += PInfo.bIsMoveParam ? std::format("\tParms.{0} = std::move({0});\n", PInfo.Name) : std::format("\tParms.{0} = {0};\n", PInfo.Name);
+			ParamAssignments += PInfo.bIsMoveParam
+				? std::format("\t{1}.{0} = std::move({0});\n", PInfo.Name, ParamVarName)
+				: std::format("\t{1}.{0} = {0};\n", PInfo.Name, ParamVarName);
 			bHasParamsToInit = true;
 		}
 
 		if (PInfo.bIsOutRef && !PInfo.bIsConst)
 		{
-			OutRefAssignments += PInfo.bIsMoveParam ? std::format("\n\t{0} = std::move(Parms.{0});", PInfo.Name) : std::format("\n\t{0} = Parms.{0};", PInfo.Name);
+			OutRefAssignments += PInfo.bIsMoveParam
+				? std::format("\n\t{0} = std::move({1}.{0});", PInfo.Name, ParamVarName)
+				: std::format("\n\t{0} = {1}.{0};", PInfo.Name, ParamVarName);
 			bHasOutRefParamsToInit = true;
 		}
 	}
@@ -420,9 +440,7 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 
 	Func->FunctionFlags = Flgs;)";
 
-	constexpr const char* ReturnValueString = R"(
-
-	return Parms.ReturnValue;)";
+	const std::string ReturnValueString = std::format("\n\n\treturn {}.ReturnValue;", ParamVarName);
 
 	UEFunction UnrealFunc = Func.GetUnrealFunction();
 
@@ -441,6 +459,54 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 
 		return Str;
 	};
+
+	if constexpr (CppSettings::bUseSDKGenFormat)
+	{
+		std::string FixedFullName = PrefixQuotsWithBackslash(UnrealFunc.GetFullName());
+		std::string FullNameLit = CppSettings::XORString
+			? std::format("{}(\"{}\")", CppSettings::XORString, FixedFullName)
+			: std::format("\"{}\"", FixedFullName);
+
+		const std::string InvokeTarget = Func.IsStatic()
+			? "\tstatic auto defaultObj = StaticClass()->ClassDefaultObject;\n\tdefaultObj->ProcessEvent(pFunc, &params);"
+			: "\tUObject *currentObj = (UObject *) this;\n\tcurrentObj->ProcessEvent(pFunc, &params);";
+
+		std::string FunctionImplementation = std::format(R"(
+// {}
+// ({})
+{}
+{} {}::{}{}
+{{
+	static UFunction *pFunc = 0;
+	if (!pFunc)
+		pFunc = UObject::FindObject<UFunction>({});
+{}{}
+	auto flags = pFunc->FunctionFlags;
+	pFunc->FunctionFlags |= 0x400;
+
+{}
+
+	pFunc->FunctionFlags = flags;{}{}{}
+}}
+
+)", UnrealFunc.GetFullName()
+, StringifyFunctionFlags(FuncInfo.FuncFlags)
+, bHasParams ? ParamDescriptionCommentString : ""
+, FuncInfo.RetType
+, StructName
+, FuncInfo.FuncNameWithParams
+, bIsConstFunc ? " const" : ""
+, FullNameLit
+, ParamVarCreationString
+, bHasParamsToInit ? ParamAssignments : ""
+, InvokeTarget
+, bHasOutRefParamsToInit ? OutRefAssignments : ""
+, bHasOutPtrParamsToInit ? OutPtrAssignments : ""
+, !FuncInfo.bIsReturningVoid ? ReturnValueString : "");
+
+		FunctionFile << FunctionImplementation;
+		return InHeaderFunctionText;
+	}
 
 	std::string FixedOuterName = PrefixQuotsWithBackslash(UnrealFunc.GetOuter().GetName());
 	std::string FixedFunctionName = PrefixQuotsWithBackslash(UnrealFunc.GetName());
@@ -606,6 +672,36 @@ std::string CppGenerator::GenerateFunctions(const StructWrapper& Struct, const M
 	if ((bWasLastFuncStatic != StaticClass.bIsStatic || bWaslastFuncConst != StaticClass.bIsConst) && !bIsFirstIteration && !bDidSwitch)
 		InHeaderFunctionText += '\n';
 
+	std::shared_ptr<StructWrapper> CurrentStructPtr = std::make_shared<StructWrapper>(Struct);
+
+	if constexpr (CppSettings::bUseSDKGenFormat)
+	{
+		std::string FullClassName = Struct.GetFullName();
+		std::string FullClassNameLit = CppSettings::XORString
+			? std::format("{}(\"{}\")", CppSettings::XORString, FullClassName)
+			: std::format("\"{}\"", FullClassName);
+
+		StaticClass.Body = std::format(
+R"({{
+	static UClass *pStaticClass = 0;
+	if (!pStaticClass)
+		pStaticClass = UObject::FindClass({});
+	return pStaticClass;
+}})", FullClassNameLit);
+
+		InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &StaticClass), StructName, FunctionFile, ParamFile, AssertionFile);
+
+		if (bIsInterface)
+		{
+			InHeaderFunctionText += '\n';
+
+			InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &Interface_AsObject), StructName, FunctionFile, ParamFile, AssertionFile);
+			InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &Interface_AsObject_Const), StructName, FunctionFile, ParamFile, AssertionFile);
+		}
+
+		return InHeaderFunctionText;
+	}
+
 	static UEClass BPGeneratedClass = nullptr;
 	
 	if (BPGeneratedClass == nullptr)
@@ -650,7 +746,6 @@ R"({{
 	return GetDefaultObjImpl<{}>();
 }})",StructName);
 
-	std::shared_ptr<StructWrapper> CurrentStructPtr = std::make_shared<StructWrapper>(Struct);
 	InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &StaticClass), StructName, FunctionFile, ParamFile, AssertionFile);
 	InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &StaticName), StructName, FunctionFile, ParamFile, AssertionFile);
 	InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &GetDefaultObj), StructName, FunctionFile, ParamFile, AssertionFile);
@@ -1441,6 +1536,51 @@ void CppGenerator::GenerateDebugAssertions(StreamType& AssertionStream)
 
 void CppGenerator::GenerateSDKHeader(StreamType& SdkHpp)
 {
+	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
+	{
+		const std::string Prefix = GetEffectiveFilePrefix();
+
+		WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp, "Includes the entire SDK");
+		SdkHpp << "#include <set>\n#include <string>\n\n";
+		SdkHpp << std::format("#include \"SDK/{}Basic.hpp\"\n\n", Prefix);
+
+		std::unordered_set<int32> IncludedParams;
+
+		auto ForEachElementCallback = [&SdkHpp, &Prefix, &IncludedParams](const PackageManagerIterationParams& OldParams, const PackageManagerIterationParams& NewParams, bool bIsStruct) -> void
+		{
+			PackageInfoHandle CurrentPackage = PackageManager::GetInfo(NewParams.RequiredPackage);
+
+			const bool bHasClassesFile = CurrentPackage.HasClasses();
+			const bool bHasStructsFile = (CurrentPackage.HasStructs() || CurrentPackage.HasEnums());
+			const bool bHasFunctionsFile = CurrentPackage.HasFunctions();
+			const std::string PkgName = Prefix + CurrentPackage.GetName();
+
+			if (bIsStruct && bHasStructsFile)
+				SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", PkgName);
+
+			if (!bIsStruct && bHasClassesFile)
+			{
+				SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n", PkgName);
+				if (bHasFunctionsFile && IncludedParams.insert(CurrentPackage.GetIndex()).second)
+					SdkHpp << std::format("#include \"SDK/{}_parameters.hpp\"\n", PkgName);
+			}
+		};
+
+		PackageManager::IterateDependencies(ForEachElementCallback);
+
+		for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos())
+		{
+			if (Package.IsEmpty() || !Package.HasFunctions())
+				continue;
+
+			if (IncludedParams.insert(Package.GetIndex()).second)
+				SdkHpp << std::format("#include \"SDK/{}{}_parameters.hpp\"\n", Prefix, Package.GetName());
+		}
+
+		WriteFileEnd(SdkHpp, EFileType::SdkHpp);
+		return;
+	}
+
 	WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp, "Includes the entire SDK. Include files directly for faster compilation!");
 
 
@@ -1467,6 +1607,36 @@ void CppGenerator::GenerateSDKHeader(StreamType& SdkHpp)
 void CppGenerator::WriteFileHead(StreamType& File, PackageInfoHandle Package, EFileType Type, const std::string& CustomFileComment, const std::string& CustomIncludes)
 {
 	namespace CppSettings = Settings::CppGenerator;
+
+	if constexpr (CppSettings::bUseSDKGenFormat)
+	{
+		if (Type != EFileType::Functions && Type != EFileType::BasicCpp)
+			File << "#pragma once\n\n";
+
+		File << std::format(R"(/********************************************
+ * SDK Generated by: iOS-Dumper-7 (SDKGen)
+ * Game: {} ({})
+ ********************************************/
+
+)", Settings::Generator::GameName, Settings::Generator::GameVersion);
+
+		if (!CustomIncludes.empty())
+			File << CustomIncludes << "\n";
+
+		if (Type == EFileType::Functions || Type == EFileType::Parameters || Type == EFileType::BasicCpp)
+			File << "#include \"../SDK.hpp\"\n\n";
+
+		if (Type == EFileType::SdkHpp)
+			return;
+
+		if constexpr (Platform::Is32Bit())
+			File << "#pragma pack(push, 0x4)\n";
+
+		if (!Settings::Config::SDKNamespaceName.empty())
+			File << std::format("namespace {}\n{{\n", Settings::Config::SDKNamespaceName);
+
+		return;
+	}
 
 	/* Write the utf8 BOM to indicate that this is a utf8 encoded file. */
 	File << "\xEF\xBB\xBF";
@@ -1588,6 +1758,20 @@ void CppGenerator::WriteFileEnd(StreamType& File, EFileType Type)
 {
 	namespace CppSettings = Settings::CppGenerator;
 
+	if constexpr (CppSettings::bUseSDKGenFormat)
+	{
+		if (Type == EFileType::SdkHpp)
+			return;
+
+		if (!Settings::Config::SDKNamespaceName.empty())
+			File << "\n}\n";
+
+		if constexpr (Platform::Is32Bit())
+			File << "#pragma pack(pop)\n";
+
+		return;
+	}
+
 	if (Type == EFileType::SdkHpp || Type == EFileType::NameCollisionsInl || Type == EFileType::UnrealContainers || Type == EFileType::UnicodeLib)
 		return; /* No namespace or packing in SDK.hpp or NameCollisions.inl */
 
@@ -1618,33 +1802,43 @@ void CppGenerator::Generate()
 	StreamType SdkHpp(MainFolder / "SDK.hpp");
 	GenerateSDKHeader(SdkHpp);
 
-	// Generate PropertyFixup.hpp
-	StreamType PropertyFixup(MainFolder / "PropertyFixup.hpp");
-	GeneratePropertyFixupFile(PropertyFixup);
-
-	// Generate NameCollisions.inl file containing forward declarations for classes in namespaces (potentially requires lock)
-	StreamType NameCollisionsInl(MainFolder / "NameCollisions.inl");
-	GenerateNameCollisionsInl(NameCollisionsInl);
-
-	// Generate UnrealContainers.hpp
-	StreamType UnrealContainers(MainFolder / "UnrealContainers.hpp");
-	GenerateUnrealContainers(UnrealContainers);
-
 	StreamType DebugAssertions;
 
-	if constexpr (Settings::Debug::bGenerateAssertionFile)
+	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
 	{
-		// Generate Assertions.inl file containing assertions on struct-size, struct-align and member offsets
-		DebugAssertions.open(MainFolder / "Assertions.inl");
-		WriteFileHead(DebugAssertions, nullptr, EFileType::DebugAssertions, "Debug assertions to verify member-offsets and struct-sizes");
-
-		//GenerateDebugAssertions(DebugAssertions);
+		const std::string Prefix = GetEffectiveFilePrefix();
+		StreamType BasicHpp(Subfolder / (Prefix + "Basic.hpp"));
+		StreamType BasicCpp(Subfolder / (Prefix + "Basic.cpp"));
+		GenerateSDKGenBasicFiles(BasicHpp, BasicCpp);
 	}
+	else
+	{
+		// Generate PropertyFixup.hpp
+		StreamType PropertyFixup(MainFolder / "PropertyFixup.hpp");
+		GeneratePropertyFixupFile(PropertyFixup);
 
-	// Generate Basic.hpp and Basic.cpp files
-	StreamType BasicHpp(Subfolder / "Basic.hpp");
-	StreamType BasicCpp(Subfolder / "Basic.cpp");
-	GenerateBasicFiles(BasicHpp, BasicCpp, (Settings::Debug::bGenerateAssertionFile ? DebugAssertions : BasicHpp));
+		// Generate NameCollisions.inl file containing forward declarations for classes in namespaces (potentially requires lock)
+		StreamType NameCollisionsInl(MainFolder / "NameCollisions.inl");
+		GenerateNameCollisionsInl(NameCollisionsInl);
+
+		// Generate UnrealContainers.hpp
+		StreamType UnrealContainers(MainFolder / "UnrealContainers.hpp");
+		GenerateUnrealContainers(UnrealContainers);
+
+		if constexpr (Settings::Debug::bGenerateAssertionFile)
+		{
+			// Generate Assertions.inl file containing assertions on struct-size, struct-align and member offsets
+			DebugAssertions.open(MainFolder / "Assertions.inl");
+			WriteFileHead(DebugAssertions, nullptr, EFileType::DebugAssertions, "Debug assertions to verify member-offsets and struct-sizes");
+
+			//GenerateDebugAssertions(DebugAssertions);
+		}
+
+		// Generate Basic.hpp and Basic.cpp files
+		StreamType BasicHpp(Subfolder / "Basic.hpp");
+		StreamType BasicCpp(Subfolder / "Basic.cpp");
+		GenerateBasicFiles(BasicHpp, BasicCpp, (Settings::Debug::bGenerateAssertionFile ? DebugAssertions : BasicHpp));
+	}
 
 
 	// Generates all packages and writes them to files
@@ -1653,13 +1847,17 @@ void CppGenerator::Generate()
 		if (Package.IsEmpty())
 			continue;
 
-		const std::string FileName = Settings::CppGenerator::FilePrefix + Package.GetName();
+		const std::string FileName = GetEffectiveFilePrefix() + Package.GetName();
 		const std::u8string U8FileName = reinterpret_cast<const std::u8string&>(FileName);
 
 		StreamType ClassesFile;
 		StreamType StructsFile;
 		StreamType ParametersFile;
 		StreamType FunctionsFile;
+
+		const bool bHasParamsFile = Settings::CppGenerator::bUseSDKGenFormat
+			? Package.HasFunctions()
+			: Package.HasParameterStructs();
 
 		/* Create files and handles namespaces and includes */
 		if (Package.HasClasses())
@@ -1688,7 +1886,7 @@ void CppGenerator::Generate()
 			GenerateEnumFwdDeclarations(StructsFile, Package, false);
 		}
 
-		if (Package.HasParameterStructs())
+		if (bHasParamsFile)
 		{
 			ParametersFile = StreamType(Subfolder / (U8FileName + u8"_parameters.hpp"));
 
@@ -1756,14 +1954,14 @@ void CppGenerator::Generate()
 		if (Package.HasStructs() || Package.HasEnums())
 			WriteFileEnd(StructsFile, EFileType::Structs);
 
-		if (Package.HasParameterStructs())
+		if (bHasParamsFile)
 			WriteFileEnd(ParametersFile, EFileType::Parameters);
 
 		if (Package.HasFunctions())
 			WriteFileEnd(FunctionsFile, EFileType::Functions);
 	}
 
-	if constexpr (Settings::Debug::bGenerateAssertionFile)
+	if constexpr (!Settings::CppGenerator::bUseSDKGenFormat && Settings::Debug::bGenerateAssertionFile)
 	{
 		WriteFileEnd(DebugAssertions, EFileType::DebugAssertions);
 	}
@@ -1830,7 +2028,9 @@ void CppGenerator::InitPredefinedMembers()
 	{
 		PredefinedMember {
 			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "inline class TUObjectArrayWrapper", .Name = "GObjects", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
+			.Type = Settings::CppGenerator::bUseSDKGenFormat ? "static FUObjectArray*" : "inline class TUObjectArrayWrapper",
+			.Name = Settings::CppGenerator::bUseSDKGenFormat ? "GUObjectArray" : "GObjects",
+			.Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
 			.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
 		},
 		PredefinedMember {
@@ -2387,6 +2587,120 @@ void CppGenerator::InitPredefinedFunctions()
 	};
 
 	PredefinedElements& UObjectPredefs = PredefinedMembers[ObjectArray::FindClassFast("Object").GetIndex()];
+
+	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
+	{
+		UObjectPredefs.Functions =
+		{
+			PredefinedFunction {
+				.CustomComment = "",
+				.ReturnType = "inline TUObjectArray&", .NameWithParams = "GetGlobalObjects()", .Body =
+R"({
+	return GUObjectArray->ObjObjects;
+})",
+				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.CustomTemplateText = "template<typename T>",
+				.ReturnType = "T*", .NameWithParams = "FindObject(const std::string& name)", .Body =
+R"({
+	for (int i = 0; i < GetGlobalObjects().Num(); ++i)
+	{
+		auto object = GetGlobalObjects().GetByIndex(i);
+		if (object == nullptr)
+			continue;
+		if (object->GetFullName() == name)
+			return static_cast<T*>(object);
+	}
+	return nullptr;
+})",
+				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.ReturnType = "UClass*", .NameWithParams = "FindClass(const std::string& name)", .Body =
+R"({
+	return FindObject<UClass>(name);
+})",
+				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.CustomTemplateText = "template<typename T>",
+				.ReturnType = "T*", .NameWithParams = "GetObjectCasted(std::size_t index)", .Body =
+R"({
+	return static_cast<T*>(GetGlobalObjects().GetByIndex(index));
+})",
+				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.ReturnType = "std::string", .NameWithParams = "GetName()", .Body =
+R"({
+	std::string name(Name.GetName());
+	if (Name.Number > 0)
+	{
+		name += '_' + std::to_string(Name.Number);
+	}
+
+	auto pos = name.rfind('/');
+	if (pos == std::string::npos)
+	{
+		return name;
+	}
+	return name.substr(pos + 1);
+})",
+				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.ReturnType = "std::string", .NameWithParams = "GetFullName()", .Body =
+R"({
+	std::string name;
+	if (Class != nullptr)
+	{
+		std::string temp;
+		for (auto p = Outer; p; p = p->Outer)
+		{
+			temp = p->GetName() + "." + temp;
+		}
+		name = Class->GetName();
+		name += " ";
+		name += temp;
+		name += GetName();
+	}
+	return name;
+})",
+				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.ReturnType = "bool", .NameWithParams = "IsA(UClass* cmp)", .Body =
+R"({
+	for (auto super = Class; super; super = static_cast<UClass*>(super->SuperStruct))
+	{
+		if (super == cmp)
+		{
+			return true;
+		}
+	}
+	return false;
+})",
+				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
+			},
+			PredefinedFunction {
+				.CustomComment = "",
+				.ReturnType = "void", .NameWithParams = "ProcessEvent(class UFunction* function, void* parms)", .Body = std::format(
+R"({{
+	return GetVFunction<void(*)(UObject*, class UFunction*, void*)>(this, {})(this, function, parms);
+}})", Off::InSDK::ProcessEvent::PEIndex),
+				.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
+			},
+		};
+
+		return;
+	}
 
 	UObjectPredefs.Functions =
 	{
@@ -3544,6 +3858,666 @@ static std::string PrettyPrintCapturedLambda(std::string Raw)
 		Out += c;
 	}
 	return Out;
+}
+
+void CppGenerator::GenerateSDKGenBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp)
+{
+	const std::string CustomIncludes =
+R"(#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <codecvt>
+#include <locale>
+#include <type_traits>
+
+#ifndef SDK_ALIGN
+	#define SDK_ALIGN(x) alignas(x)
+#endif
+)";
+
+	WriteFileHead(BasicHpp, nullptr, EFileType::BasicHpp, "Basic SDK types", CustomIncludes);
+	WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp, "Basic SDK implementations");
+
+	BasicHpp <<
+R"(using int8 = int8_t;
+using int16 = int16_t;
+using int32 = int32_t;
+using int64 = int64_t;
+using uint8 = uint8_t;
+using uint16 = uint16_t;
+using uint32 = uint32_t;
+using uint64 = uint64_t;
+using EObjectFlags = int32_t;
+using EClassCastFlags = uint64_t;
+
+template<typename Fn>
+inline Fn GetVFunction(void* thiz, int idx)
+{
+	auto VTable = *reinterpret_cast<void***>(const_cast<void*>(thiz));
+	return (Fn)(VTable[idx]);
+}
+
+class UObject;
+
+class FUObjectItem
+{
+public:
+	UObject* Object;
+	int32_t Flags;
+	int32_t ClusterIndex;
+	int32_t SerialNumber;
+
+	enum class ObjectFlags : int32_t
+	{
+		None = 0,
+		Native = 1 << 25,
+		Async = 1 << 26,
+		AsyncLoading = 1 << 27,
+		Unreachable = 1 << 28,
+		PendingKill = 1 << 29,
+		RootSet = 1 << 30,
+		NoStrongReference = 1 << 31
+	};
+
+	inline bool IsUnreachable() const
+	{
+		return !!(Flags & static_cast<std::underlying_type_t<ObjectFlags>>(ObjectFlags::Unreachable));
+	}
+	inline bool IsPendingKill() const
+	{
+		return !!(Flags & static_cast<std::underlying_type_t<ObjectFlags>>(ObjectFlags::PendingKill));
+	}
+};
+
+)";
+
+	if (ObjectArray::IsChunked())
+	{
+		BasicHpp <<
+R"(class TUObjectArray
+{
+public:
+	static constexpr int32_t NumElementsPerChunk = 64 * 1024;
+
+	inline int32_t Num() const
+	{
+		return NumElements;
+	}
+
+	inline UObject* GetByIndex(int32_t index) const
+	{
+		FUObjectItem* Item = GetItemByIndex(index);
+		return Item ? Item->Object : nullptr;
+	}
+
+	inline FUObjectItem* GetItemByIndex(int32_t index) const
+	{
+		if (index < 0 || index >= NumElements)
+			return nullptr;
+		const int32_t ChunkIndex = index / NumElementsPerChunk;
+		const int32_t WithinChunkIndex = index % NumElementsPerChunk;
+		if (ChunkIndex >= NumChunks)
+			return nullptr;
+		FUObjectItem* Chunk = Objects[ChunkIndex];
+		return Chunk ? &Chunk[WithinChunkIndex] : nullptr;
+	}
+
+private:
+	FUObjectItem** Objects;
+	FUObjectItem* PreAllocatedObjects;
+	int32_t MaxElements;
+	int32_t NumElements;
+	int32_t MaxChunks;
+	int32_t NumChunks;
+};
+
+)";
+	}
+	else
+	{
+		BasicHpp <<
+R"(class TUObjectArray
+{
+public:
+	inline int32_t Num() const
+	{
+		return NumElements;
+	}
+
+	inline UObject* GetByIndex(int32_t index) const
+	{
+		return Objects[index].Object;
+	}
+
+	inline FUObjectItem* GetItemByIndex(int32_t index) const
+	{
+		if (index < NumElements)
+		{
+			return &Objects[index];
+		}
+		return nullptr;
+	}
+
+private:
+	FUObjectItem* Objects;
+	int32_t MaxElements;
+	int32_t NumElements;
+};
+
+)";
+	}
+
+	BasicHpp <<
+R"(class FUObjectArray
+{
+public:
+	int32_t ObjFirstGCIndex;
+	int32_t ObjLastNonGCIndex;
+	int32_t MaxObjectsNotConsideredByGC;
+	int32_t OpenForDisregardForGC;
+	TUObjectArray ObjObjects;
+};
+
+template<class T>
+struct TArray
+{
+	friend struct FString;
+
+public:
+	inline TArray()
+	{
+		Data = nullptr;
+		Count = Max = 0;
+	}
+
+	inline int Num() const
+	{
+		return Count;
+	}
+
+	inline T& operator[](int i)
+	{
+		return Data[i];
+	}
+
+	inline const T& operator[](int i) const
+	{
+		return Data[i];
+	}
+
+	inline bool IsValidIndex(int i) const
+	{
+		return i < Num();
+	}
+
+private:
+	T* Data;
+	int32_t Count;
+	int32_t Max;
+};
+
+)";
+
+	if (Settings::Internal::bUseNamePool)
+	{
+		BasicHpp <<
+R"(struct FNameEntryHeader
+{
+	uint16_t bIsWide : 1;
+	uint16_t LowercaseProbeHash : 5;
+	uint16_t Len : 10;
+};
+
+class FNameEntry
+{
+public:
+	FNameEntryHeader Header;
+	union
+	{
+		char AnsiName[1024];
+		wchar_t WideName[1024];
+	};
+
+	inline bool IsWide() const { return Header.bIsWide; }
+	inline int32_t GetLength() const { return Header.Len; }
+	inline const char* GetAnsiName() const { return AnsiName; }
+	inline const wchar_t* GetWideName() const { return WideName; }
+};
+
+class FNamePool
+{
+public:
+	uint8_t Lock[8];
+	uint32_t CurrentBlock;
+	uint32_t CurrentByteCursor;
+	uint8_t* Blocks[8192];
+
+	inline FNameEntry* GetEntryById(uint32_t id) const
+	{
+		const uint32_t Block = id >> 16;
+		const uint32_t Offset = id & 0xFFFF;
+		return reinterpret_cast<FNameEntry*>(Blocks[Block] + Offset * 2);
+	}
+};
+
+struct FName
+{
+	int32_t ComparisonIndex;
+	int32_t Number;
+
+	inline FName() : ComparisonIndex(0), Number(0) {}
+	inline FName(int32_t i) : ComparisonIndex(i), Number(0) {}
+
+	static FNamePool* GNames;
+	static inline FNamePool& GetNames() { return *GNames; }
+
+	inline std::string GetName() const
+	{
+		FNameEntry* Entry = GetNames().GetEntryById(static_cast<uint32_t>(ComparisonIndex));
+		if (!Entry) return "None";
+		return std::string(Entry->GetAnsiName(), Entry->GetLength());
+	}
+
+	inline bool operator==(const FName& other) const
+	{
+		return ComparisonIndex == other.ComparisonIndex;
+	}
+};
+
+)";
+	}
+	else
+	{
+		BasicHpp <<
+R"(class FNameEntry
+{
+public:
+	static const auto NAME_WIDE_MASK = 0x1;
+	static const auto NAME_INDEX_SHIFT = 1;
+
+	int32_t Index;
+#if defined(__LP64__)
+	char pad[0x8];
+#else
+	char pad[0x4];
+#endif
+
+	union
+	{
+		char AnsiName[1024];
+		wchar_t WideName[1024];
+	};
+
+	inline const int32_t GetIndex() const
+	{
+		return Index >> NAME_INDEX_SHIFT;
+	}
+
+	inline bool IsWide() const
+	{
+		return Index & NAME_WIDE_MASK;
+	}
+
+	inline const char* GetAnsiName() const
+	{
+		return AnsiName;
+	}
+
+	inline const wchar_t* GetWideName() const
+	{
+		return WideName;
+	}
+};
+
+template<typename ElementType, int32_t MaxTotalElements, int32_t ElementsPerChunk>
+class TStaticIndirectArrayThreadSafeRead
+{
+public:
+	inline size_t Num() const
+	{
+		return NumElements;
+	}
+
+	inline bool IsValidIndex(int32_t index) const
+	{
+		return index < Num() && index > 0;
+	}
+
+	inline ElementType const* const& operator[](int32_t index) const
+	{
+		return *GetItemPtr(index);
+	}
+
+private:
+	inline ElementType const* const* GetItemPtr(int32_t Index) const
+	{
+		int32_t ChunkIndex = Index / ElementsPerChunk;
+		int32_t WithinChunkIndex = Index % ElementsPerChunk;
+		ElementType** Chunk = Chunks[ChunkIndex];
+		return Chunk + WithinChunkIndex;
+	}
+
+	enum
+	{
+		ChunkTableSize = (MaxTotalElements + ElementsPerChunk - 1) / ElementsPerChunk
+	};
+
+	ElementType** Chunks[ChunkTableSize];
+	int32_t NumElements;
+	int32_t NumChunks;
+};
+
+using TNameEntryArray = TStaticIndirectArrayThreadSafeRead<FNameEntry, 2 * 1024 * 1024, 16384>;
+
+struct FName
+{
+	union
+	{
+		struct
+		{
+			int32_t ComparisonIndex;
+			int32_t Number;
+		};
+	};
+
+	inline FName() : ComparisonIndex(0), Number(0) {}
+	inline FName(int32_t i) : ComparisonIndex(i), Number(0) {}
+
+	FName(const char* nameToFind) : ComparisonIndex(0), Number(0)
+	{
+		static std::unordered_set<int> cache;
+
+		for (auto i : cache)
+		{
+			if (!std::strcmp(GetNames()[i]->GetAnsiName(), nameToFind))
+			{
+				ComparisonIndex = i;
+				return;
+			}
+		}
+
+		for (size_t i = 0; i < GetNames().Num(); ++i)
+		{
+			if (GetNames()[static_cast<int32_t>(i)] != nullptr)
+			{
+				if (!std::strcmp(GetNames()[static_cast<int32_t>(i)]->GetAnsiName(), nameToFind))
+				{
+					cache.insert(static_cast<int>(i));
+					ComparisonIndex = static_cast<int32_t>(i);
+					return;
+				}
+			}
+		}
+	}
+
+	static TNameEntryArray* GNames;
+	static inline TNameEntryArray& GetNames()
+	{
+		return *GNames;
+	}
+
+	inline const char* GetName() const
+	{
+		return GetNames()[ComparisonIndex]->GetAnsiName();
+	}
+
+	inline bool operator==(const FName& other) const
+	{
+		return ComparisonIndex == other.ComparisonIndex;
+	}
+};
+
+)";
+	}
+
+	BasicHpp <<
+R"(struct FString : private TArray<unsigned short>
+{
+	inline FString() {}
+
+	FString(const std::wstring& s)
+	{
+		Max = Count = !s.empty() ? static_cast<int32_t>((s.length() * 2) + 1) : 0;
+		if (Count)
+		{
+			Data = const_cast<unsigned short*>(reinterpret_cast<const unsigned short*>(s.data()));
+		}
+	}
+
+	FString(const wchar_t* s) : FString(std::wstring(s)) {}
+	FString(const wchar_t* s, int len) : FString(std::wstring(s, s + len)) {}
+
+	inline bool IsValid() const
+	{
+		return Data != nullptr;
+	}
+
+	inline std::string ToString() const
+	{
+		if (!Data || Count <= 0) return "";
+		std::string out;
+		out.reserve(Count);
+		for (int i = 0; i < Count && Data[i]; ++i)
+		{
+			out.push_back(static_cast<char>(Data[i] & 0xFF));
+		}
+		return out;
+	}
+};
+
+template<class TEnum>
+class TEnumAsByte
+{
+public:
+	inline TEnumAsByte() {}
+	inline TEnumAsByte(TEnum _value) : value(static_cast<uint8_t>(_value)) {}
+	explicit inline TEnumAsByte(int32_t _value) : value(static_cast<uint8_t>(_value)) {}
+	explicit inline TEnumAsByte(uint8_t _value) : value(_value) {}
+
+	inline operator TEnum() const { return static_cast<TEnum>(value); }
+	inline TEnum GetValue() const { return static_cast<TEnum>(value); }
+
+private:
+	uint8_t value;
+};
+
+class FScriptInterface
+{
+private:
+	UObject* ObjectPointer;
+	void* InterfacePointer;
+
+public:
+	inline UObject* GetObject() const { return ObjectPointer; }
+	inline UObject*& GetObjectRef() { return ObjectPointer; }
+	inline void* GetInterface() const { return ObjectPointer != nullptr ? InterfacePointer : nullptr; }
+};
+
+template<class InterfaceType>
+class TScriptInterface : public FScriptInterface
+{
+public:
+	inline InterfaceType* operator->() const { return (InterfaceType*)GetInterface(); }
+	inline InterfaceType& operator*() const { return *((InterfaceType*)GetInterface()); }
+	inline operator bool() const { return GetInterface() != nullptr; }
+};
+
+struct FText
+{
+#if defined(__LP64__)
+	char pad[24];
+#else
+	char pad[12];
+#endif
+};
+
+struct FScriptDelegate
+{
+	char pad[16];
+};
+
+struct FScriptMulticastDelegate
+{
+#if defined(__LP64__)
+	char pad[16];
+#else
+	char pad[12];
+#endif
+};
+
+template<typename TSignature>
+struct TDelegate
+{
+	char pad[16];
+};
+
+template<typename TSignature>
+struct TMulticastInlineDelegate
+{
+	char pad[16];
+};
+
+template<typename Key, typename Value>
+class TMap
+{
+#if defined(__LP64__)
+	char pad[80];
+#else
+	char pad[60];
+#endif
+};
+
+template<typename ElementType>
+class TSet
+{
+#if defined(__LP64__)
+	char pad[80];
+#else
+	char pad[60];
+#endif
+};
+
+template<class TClass>
+class TSubclassOf
+{
+public:
+	class UClass* Class;
+};
+
+struct FWeakObjectPtr
+{
+public:
+	inline bool SerialNumbersMatch(FUObjectItem* ObjectItem) const
+	{
+		return ObjectItem->SerialNumber == ObjectSerialNumber;
+	}
+
+	bool IsValid() const;
+	UObject* Get() const;
+
+	int32_t ObjectIndex;
+	int32_t ObjectSerialNumber;
+};
+
+template<class T, class TWeakObjectPtrBase = FWeakObjectPtr>
+struct TWeakObjectPtr : private TWeakObjectPtrBase
+{
+public:
+	inline T* Get() const { return (T*)TWeakObjectPtrBase::Get(); }
+	inline T& operator*() const { return *Get(); }
+	inline T* operator->() const { return Get(); }
+	inline bool IsValid() const { return TWeakObjectPtrBase::IsValid(); }
+};
+
+template<class T, class TBASE>
+class TAutoPointer : public TBASE
+{
+public:
+	inline operator T*() const { return TBASE::Get(); }
+	inline operator const T*() const { return (const T*)TBASE::Get(); }
+	explicit inline operator bool() const { return TBASE::Get() != nullptr; }
+};
+
+template<class T>
+class TAutoWeakObjectPtr : public TAutoPointer<T, TWeakObjectPtr<T>>
+{
+public:
+};
+
+template<typename TObjectID>
+class TPersistentObjectPtr
+{
+public:
+	FWeakObjectPtr WeakPtr;
+	int32_t TagAtLastTest;
+	TObjectID ObjectID;
+};
+
+struct FStringAssetReference_ { char pad[16]; };
+class FAssetPtr : public TPersistentObjectPtr<FStringAssetReference_> {};
+template<typename ObjectType> class TAssetPtr : public FAssetPtr {};
+
+struct FUniqueObjectGuid_ { char pad[16]; };
+class FLazyObjectPtr : public TPersistentObjectPtr<FUniqueObjectGuid_> {};
+template<typename ObjectType> class TLazyObjectPtr : public FLazyObjectPtr {};
+
+struct FSoftObjectPath_ { char pad[32]; };
+template<typename ObjectType>
+class TSoftObjectPtr : public TPersistentObjectPtr<FSoftObjectPath_> {};
+template<typename ObjectType>
+class TSoftClassPtr : public TPersistentObjectPtr<FSoftObjectPath_> {};
+
+template<typename FieldType>
+struct TFieldPath
+{
+	char pad[32];
+};
+
+struct FUtf8String : private TArray<char> {};
+
+template<typename ValueType, bool bHasBool = false>
+struct TOptional
+{
+	ValueType Value;
+};
+)";
+
+	WriteFileEnd(BasicHpp, EFileType::BasicHpp);
+
+	BasicCpp << std::format(
+R"({}* FName::GNames = nullptr;
+FUObjectArray* UObject::GUObjectArray = nullptr;
+
+bool FWeakObjectPtr::IsValid() const
+{{
+	if (ObjectSerialNumber == 0 || ObjectIndex < 0)
+		return false;
+
+	auto ObjectItem = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
+	if (!ObjectItem)
+		return false;
+
+	if (!SerialNumbersMatch(ObjectItem))
+		return false;
+
+	return !(ObjectItem->IsUnreachable() || ObjectItem->IsPendingKill());
+}}
+
+UObject* FWeakObjectPtr::Get() const
+{{
+	if (IsValid())
+	{{
+		auto ObjectItem = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
+		if (ObjectItem)
+			return ObjectItem->Object;
+	}}
+	return nullptr;
+}}
+)", Settings::Internal::bUseNamePool ? "FNamePool" : "TNameEntryArray");
+
+	WriteFileEnd(BasicCpp, EFileType::BasicCpp);
 }
 
 void CppGenerator::GenerateBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp, StreamType& AssertionsFile)
