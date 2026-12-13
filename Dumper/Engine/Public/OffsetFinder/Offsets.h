@@ -48,6 +48,10 @@ namespace Off
 		namespace World
 		{
 			inline int32 GWorld = 0x0;
+			inline int32 GEngine = 0x0;
+			inline int32 EngineGameViewport = 0x0;
+			inline int32 ViewportWorld = 0x0;
+			inline uintptr_t LiveWorld = 0x0;
 
 			void InitGWorld();
 		}

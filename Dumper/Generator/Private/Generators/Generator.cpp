@@ -1884,15 +1884,24 @@ namespace
 
 		const uintptr_t ImageBase = GetModuleBase();
 		const uintptr_t LiveNames = reinterpret_cast<uintptr_t>(NameArray::DEBUGGetGNames());
-		const uintptr_t GNames = LiveNames ? LiveNames : (ImageBase + static_cast<uintptr_t>(Off::InSDK::NameArray::GNames));
+		const uintptr_t GNamesRVA = static_cast<uintptr_t>(Off::InSDK::NameArray::GNames);
+		const uintptr_t GNames = LiveNames ? LiveNames : (ImageBase + GNamesRVA);
 		/* Off::InSDK::ObjArray::GObjects points at the inner TUObjectArray
 		 * (FUObjectArray+0x10).  SDKGen and the common PUBG bases expect the
 		 * FUObjectArray base, so subtract the 0x10 preamble. */
-		const uintptr_t GObjects = ImageBase + static_cast<uintptr_t>(Off::InSDK::ObjArray::GObjects) - 0x10;
+		const uintptr_t GObjectsRVA = static_cast<uintptr_t>(Off::InSDK::ObjArray::GObjects) - 0x10;
+		const uintptr_t GObjects = ImageBase + GObjectsRVA;
 
 		Out << std::uppercase << std::hex << std::showbase;
 		Out << "gname = " << GNames << "\n";
+		Out << "gname_rva = " << GNamesRVA << "\n";
 		Out << "uobject = " << GObjects << "\n";
+		Out << "uobject_rva = " << GObjectsRVA << "\n";
+		Out << "gworld_rva = " << static_cast<uintptr_t>(Off::InSDK::World::GWorld) << "\n";
+		Out << "gworld_live = " << Off::InSDK::World::LiveWorld << "\n";
+		Out << "gengine_rva = " << static_cast<uintptr_t>(Off::InSDK::World::GEngine) << "\n";
+		Out << "gengine_viewport_off = " << static_cast<uintptr_t>(Off::InSDK::World::EngineGameViewport) << "\n";
+		Out << "viewport_world_off = " << static_cast<uintptr_t>(Off::InSDK::World::ViewportWorld) << "\n";
 		Out << std::dec << std::noshowbase;
 		Out << "processevent = " << Off::InSDK::ProcessEvent::PEIndex << "\n";
 		/* PUBG's UObject vtable layout has kept GetDefaultObject at index 111. */
@@ -1957,7 +1966,13 @@ namespace
 			<< std::dec << std::nouppercase << "   count: " << ObjectArray::Num() << "\n";
 		Out << "ObjObjects ptr  0x" << std::uppercase << std::hex
 			<< reinterpret_cast<uintptr_t>(ObjectArray::DEBUGGetGObjects())
-			<< std::dec << std::nouppercase << "\n\n";
+			<< std::dec << std::nouppercase << "\n";
+		Out << "GNames RVA      0x" << std::uppercase << std::hex << static_cast<uintptr_t>(Off::InSDK::NameArray::GNames) << std::dec << std::nouppercase << "\n";
+		Out << "GWorld RVA      0x" << std::uppercase << std::hex << static_cast<uintptr_t>(Off::InSDK::World::GWorld)
+			<< "   live: 0x" << Off::InSDK::World::LiveWorld << std::dec << std::nouppercase << "\n";
+		Out << "GEngine RVA     0x" << std::uppercase << std::hex << static_cast<uintptr_t>(Off::InSDK::World::GEngine)
+			<< "   (GameViewport=0x" << Off::InSDK::World::EngineGameViewport
+			<< ", World=0x" << Off::InSDK::World::ViewportWorld << ")" << std::dec << std::nouppercase << "\n\n";
 
 		Out << "- Output paths -\n";
 		Out << "Folder:\n  " << GameFolder.string() << "\n";

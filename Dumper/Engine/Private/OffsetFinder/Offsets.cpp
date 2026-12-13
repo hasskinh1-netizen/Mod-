@@ -116,6 +116,7 @@ void Off::InSDK::World::InitGWorld()
 	 * the generated UWorld::GetWorld() falls back to, so a stable slot for it
 	 * is guaranteed to track map changes. */
 	uintptr_t ViewportWorld = 0;
+	uintptr_t EngineInstance = 0;
 	{
 		UEClass UEngine = ObjectArray::FindClassFast("Engine");
 		UEClass UGameViewportClient = ObjectArray::FindClassFast("GameViewportClient");
@@ -126,6 +127,9 @@ void Off::InSDK::World::InitGWorld()
 
 			if (GameViewportProp && WorldProp)
 			{
+				Off::InSDK::World::EngineGameViewport = GameViewportProp.GetOffset();
+				Off::InSDK::World::ViewportWorld = WorldProp.GetOffset();
+
 				for (UEObject Obj : ObjectArray())
 				{
 					const void* Address = Obj.GetAddress();
@@ -143,11 +147,23 @@ void Off::InSDK::World::InitGWorld()
 					if (!WorldPtr || IsBadReadPtr(WorldPtr))
 						continue;
 
+					EngineInstance = reinterpret_cast<uintptr_t>(Engine);
 					ViewportWorld = WorldPtr;
-					LogInfo("InitGWorld: UEngine::GameViewport->World = 0x%lX", WorldPtr);
+					Off::InSDK::World::LiveWorld = WorldPtr;
+					LogInfo("InitGWorld: UEngine = 0x%lX, GameViewport->World = 0x%lX", EngineInstance, WorldPtr);
 					break;
 				}
 			}
+		}
+	}
+
+	if (EngineInstance != 0)
+	{
+		if (void* FoundEngine = FindPointerInSegments(EngineInstance))
+		{
+			Off::InSDK::World::GEngine = Platform::GetOffset(FoundEngine);
+			LogSuccess("InitGWorld: GEngine-Offset = 0x%X (GameViewport=0x%X, World=0x%X)",
+				Off::InSDK::World::GEngine, Off::InSDK::World::EngineGameViewport, Off::InSDK::World::ViewportWorld);
 		}
 	}
 
