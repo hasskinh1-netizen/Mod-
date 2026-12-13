@@ -6,6 +6,7 @@
 #include "Unreal/UnrealObjects.h"
 #include "Unreal/ObjectArray.h"
 #include "OffsetFinder/Offsets.h"
+#include "Platform/Private/PlatformIOS.h"
 
 
 #include "Menu/Logger.h"
