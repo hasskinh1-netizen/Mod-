@@ -17,6 +17,10 @@ void DumpUEOffsetsHeader(const fs::path& DumperFolder);
  * by common PUBG cheat bases from the live SDK dump and writes PUBGOffsets.hpp. */
 void DumpPUBGOffsetsHeader(const fs::path& GameFolder);
 
+/* PUBG Mobile extras.  DumpPUBGOffsetNamespaceHeader() emits pubg_offset.h
+ * matching the nested `namespace PubgOffset` layout (Dolphins / admin private). */
+void DumpPUBGOffsetNamespaceHeader(const fs::path& GameFolder);
+
 /* PUBG Mobile extras.  DumpPUBGReportFunctions() scans the live UObject array
  * for UFunction objects related to reports/complaints/anti-cheat and writes
  * PUBGReportFunctions.txt plus PUBGReportFunctions.hpp with unslid offsets and

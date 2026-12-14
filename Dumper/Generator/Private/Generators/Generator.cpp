@@ -1,6 +1,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <cstdint>
@@ -100,9 +101,12 @@ bool Generator::InitEngineCore()
 		if (BLTarget && BLTarget >= ImageBase && BLTarget < (ImageBase + ImageSize))
 		{
 			gPUBGGNameFuncRVA = static_cast<int32>(BLTarget - ImageBase);
+			Off::InSDK::NameArray::GNameFunc = gPUBGGNameFuncRVA;
 			LogInfo("PUBG gNameaddr: RVA=0x%X (IDA=0x%lX)", gPUBGGNameFuncRVA, static_cast<uintptr_t>(0x100000000ULL + gPUBGGNameFuncRVA));
 		}
 	}
+	if (PUBGGNamesOff != 0)
+		Off::InSDK::NameArray::GNameData = PUBGGNamesOff;
 
 	Settings::Internal::bIsPUBGProfile = (PUBGGObjectsOff != 0 || PUBGGNamesOff != 0);
 	if (Settings::Internal::bIsPUBGProfile)
@@ -1413,6 +1417,313 @@ void DumpPUBGOffsetsHeader(const fs::path& GameFolder)
 		OutPath.string().c_str(), Resolved, Candidates, VTableOffsets, Manual, Fallbacks);
 }
 
+void DumpPUBGOffsetNamespaceHeader(const fs::path& GameFolder)
+{
+	if (!Settings::Internal::bIsPUBGProfile)
+		return;
+
+	const fs::path OutPath = GameFolder / "pubg_offset.h";
+	std::ofstream Out(OutPath);
+	if (!Out)
+	{
+		LogError("DumpPUBGOffsetNamespaceHeader: failed to open %s", OutPath.string().c_str());
+		return;
+	}
+
+	std::unordered_map<std::string, UEClass> Classes;
+	std::unordered_map<std::string, UEStruct> Structs;
+	for (UEObject Object : ObjectArray())
+	{
+		const void* Address = Object.GetAddress();
+		if (!Address || IsBadReadPtr(Address))
+			continue;
+
+		if (Object.IsA(EClassCastFlags::Class))
+		{
+			const std::string Name = Object.GetName();
+			if (Classes.find(Name) == Classes.end())
+				Classes.emplace(Name, Object.Cast<UEClass>());
+		}
+		else if (Object.IsA(EClassCastFlags::Struct))
+		{
+			const std::string Name = Object.GetName();
+			if (Structs.find(Name) == Structs.end())
+				Structs.emplace(Name, Object.Cast<UEStruct>());
+		}
+	}
+
+	struct ResolvedOff
+	{
+		uint32_t Value = 0;
+		bool bResolved = false;
+		std::string Source;
+	};
+
+	auto ResolveMember = [&](const char* ClassList, std::initializer_list<const char*> Members, uint32_t Fallback) -> ResolvedOff
+	{
+		for (const std::string& ClassName : SplitClassList(ClassList))
+		{
+			auto It = Classes.find(ClassName);
+			if (It == Classes.end())
+				continue;
+
+			for (const char* MemberName : Members)
+			{
+				UEProperty Prop;
+				std::string Owner;
+				if (FindMemberInHierarchy(It->second, MemberName, Prop, Owner))
+				{
+					const int32 Off = Prop.GetOffset();
+					if (Off > 0 && Off < 0x100000)
+						return { static_cast<uint32_t>(Off), true, Owner + "::" + MemberName };
+				}
+			}
+		}
+		return { Fallback, false, "fallback" };
+	};
+
+	auto ResolveStructMember = [&](const char* StructName, const char* MemberName, uint32_t Fallback) -> ResolvedOff
+	{
+		auto It = Structs.find(StructName);
+		if (It != Structs.end())
+		{
+			UEProperty Prop;
+			std::string Owner;
+			if (FindMemberInHierarchy(It->second, MemberName, Prop, Owner))
+			{
+				const int32 Off = Prop.GetOffset();
+				if (Off >= 0 && Off < 0x10000)
+					return { static_cast<uint32_t>(Off), true, Owner + "::" + MemberName };
+			}
+		}
+		return { Fallback, false, "fallback" };
+	};
+
+	auto ResolveStructSize = [&](const char* StructName, uint32_t Fallback) -> ResolvedOff
+	{
+		auto It = Structs.find(StructName);
+		if (It != Structs.end())
+		{
+			const int32 Size = It->second.GetStructSize();
+			if (Size > 0 && Size < 0x10000)
+				return { static_cast<uint32_t>(Size), true, std::string("sizeof(") + StructName + ")" };
+		}
+		return { Fallback, false, "fallback" };
+	};
+
+	auto ResolveVTable = [&](const char* ClassList, std::initializer_list<const char*> FuncNames, uint32_t Fallback) -> ResolvedOff
+	{
+		for (const std::string& ClassName : SplitClassList(ClassList))
+		{
+			auto It = Classes.find(ClassName);
+			if (It == Classes.end())
+				continue;
+
+			for (const char* FuncName : FuncNames)
+			{
+				const PUBGResolveResult Res = ResolveVTableMember(It->second, FuncName);
+				if (Res.bFound)
+					return { Res.Offset, true, std::string("vtable ") + Res.Owner + "::" + Res.Member };
+			}
+		}
+		return { Fallback, false, "fallback" };
+	};
+
+	auto Hex = [](uint32_t Val) -> std::string
+	{
+		char Buf[32]{};
+		std::snprintf(Buf, sizeof(Buf), "0x%x", Val);
+		return Buf;
+	};
+
+	const ResolvedOff NetDriver            = ResolveMember("World", { "NetDriver" }, 0x38);
+	const ResolvedOff ServerConnection     = ResolveMember("NetDriver", { "ServerConnection" }, 0x78);
+	const ResolvedOff PlayerController     = ResolveMember("NetConnection,Player,LocalPlayer", { "PlayerController" }, 0x30);
+
+	const ResolvedOff SelfOffset           = ResolveMember("STExtraPlayerController", { "STExtraBaseCharacter" }, 0x27a8);
+	const ResolvedOff MouseOffset          = ResolveMember("Controller", { "ControlRotation" }, 0x478);
+	const ResolvedOff CameraManagerOffset  = ResolveMember("PlayerController", { "PlayerCameraManager" }, 0x4e0);
+	const ResolvedOff ViewTarget           = ResolveMember("PlayerCameraManager", { "ViewTarget" }, 0x1040);
+	const ResolvedOff PovInner             = ResolveStructMember("TViewTarget", "POV", 0x10);
+	const ResolvedOff LineOfSightTo        = ResolveVTable("Controller,PlayerController", { "LineOfSightTo" }, 0x7a8);
+
+	const ResolvedOff ULevelOffset         = ResolveMember("World", { "PersistentLevel" }, 0x30);
+	const uint32_t ObjectArrayOff          = (Off::InSDK::ULevel::Actors > 0) ? static_cast<uint32_t>(Off::InSDK::ULevel::Actors) : 0xA0u;
+	const uint32_t ObjectCountOff          = ObjectArrayOff + 0x8u;
+
+	const uint32_t ClassIdOff              = (Off::UObject::Name > 0) ? static_cast<uint32_t>(Off::UObject::Name) : 0x18u;
+	const uint32_t ClassNameOff            = (!Settings::Internal::bUseNamePool && Off::FNameEntry::NameArray::StringOffset > 0)
+		? static_cast<uint32_t>(Off::FNameEntry::NameArray::StringOffset)
+		: 0xCu;
+
+	const ResolvedOff AddYaw               = ResolveVTable("Pawn,PlayerController", { "AddControllerYawInput", "AddYawInput" }, 0x888);
+	const ResolvedOff AddRoll              = ResolveVTable("Pawn,PlayerController", { "AddControllerRollInput", "AddRollInput" }, 0x880);
+	const ResolvedOff AddPitch             = ResolveVTable("Pawn,PlayerController", { "AddControllerPitchInput", "AddPitchInput" }, 0x890);
+
+	const ResolvedOff StatusOffset         = ResolveMember("STExtraCharacter", { "CurrentStates" }, 0xfa8);
+	const ResolvedOff TeamOffset           = ResolveMember("UAECharacter", { "TeamID" }, 0x938);
+	const ResolvedOff NameOffset           = ResolveMember("UAECharacter", { "PlayerName" }, 0x900);
+	const ResolvedOff RobotOffset          = ResolveMember("UAECharacter", { "bEnsure", "bIsAI" }, 0x9e7);
+	const ResolvedOff HpOffset             = ResolveMember("STExtraCharacter", { "Health" }, 0xdb8);
+	const ResolvedOff HpmaxOffset          = ResolveMember("STExtraCharacter", { "HealthMax" }, 0xdbc);
+	const ResolvedOff DeadOffset           = ResolveMember("STExtraCharacter", { "bDead" }, 0xdd4);
+
+	const ResolvedOff VehicleCommon        = ResolveMember("STExtraVehicleBase", { "VehicleCommon" }, 0xbd8);
+	const ResolvedOff VehicleHP            = ResolveMember("VehicleCommonComponent", { "HP", "Hp" }, 0x33c);
+	const ResolvedOff VehicleHPMax         = ResolveMember("VehicleCommonComponent", { "HPMax" }, 0x338);
+	const ResolvedOff VehicleFuel          = ResolveMember("VehicleCommonComponent", { "Fuel" }, 0x3fc);
+	const ResolvedOff VehicleFuelMax       = ResolveMember("VehicleCommonComponent", { "FuelMax" }, 0x3f8);
+
+	const ResolvedOff MoveCoordOffset      = ResolveMember("Actor", { "ReplicatedMovement" }, 0xb0);
+	const ResolvedOff MeshOffset           = ResolveMember("Character", { "Mesh" }, 0x4a8);
+	const ResolvedOff BoneCountOffset      = ResolveMember("SkinnedMeshComponent,SkeletalMeshComponent", { "SkeletalMesh" }, 0x838);
+
+	const ResolvedOff RelativeScale3D      = ResolveMember("SceneComponent", { "RelativeScale3D" }, 0x19c);
+	const uint32_t HumanOffset             = RelativeScale3D.bResolved
+		? ((RelativeScale3D.Value + 0x0Cu + 0x0Fu) & ~0x0Fu)
+		: 0x1b0u;
+	const ResolvedOff MasterPose           = ResolveMember("SkinnedMeshComponent", { "MasterPoseComponent" }, 0x8a0);
+	const uint32_t BonesOffset             = MasterPose.bResolved ? (MasterPose.Value + 0x08u) : 0x8a8u;
+
+	const ResolvedOff OpenFireOffset       = ResolveMember("STExtraBaseCharacter", { "bIsWeaponFiring" }, 0x1708);
+	const ResolvedOff OpenTheSightOffset   = ResolveMember("STExtraCharacter", { "bIsGunADS" }, 0x1071);
+	const ResolvedOff LastUpdateStatus     = ResolveMember("STExtraBaseCharacter", { "LastUpdateStatusKeyList" }, 0x29d0);
+	const ResolvedOff EquipWeaponInner     = ResolveStructMember("AnimStatusKeyList", "EquipWeapon", 0x20);
+
+	const ResolvedOff MasterOffset         = ResolveMember("Actor", { "Owner" }, 0xB0);
+	const ResolvedOff ShootModeOffset      = ResolveMember("STExtraShootWeapon", { "ShootMode" }, 0x1068);
+	const ResolvedOff WeaponAttrOffset     = ResolveMember("STExtraShootWeapon", { "ShootWeaponEntityComp" }, 0x1250);
+	const ResolvedOff BulletSpeedOffset    = ResolveMember("ShootWeaponEntity", { "BulletFireSpeed" }, 0x4c0);
+	const ResolvedOff RecoilOffset         = ResolveMember("ShootWeaponEntity", { "RecoilKickADS" }, 0xc50);
+
+	const ResolvedOff GoodsListOffset      = ResolveMember("PickUpListWrapperActor,PickUpDataComponent", { "PickUpDataList" }, 0x8b0);
+	const ResolvedOff GoodsDataBase        = ResolveStructSize("PickUpItemData", 0x38);
+
+	const ResolvedOff CoordOffset          = ResolveMember("Actor", { "RootComponent" }, 0x1b0);
+	const ResolvedOff RelativeLocation     = ResolveMember("SceneComponent", { "RelativeLocation" }, 0x184);
+	const uint32_t BoundsOriginOffset      = (RelativeLocation.bResolved && RelativeLocation.Value >= 0x1Cu)
+		? (RelativeLocation.Value - 0x1Cu)
+		: 0x168u;
+	const uint32_t BoundsExtentZOffset     = (RelativeLocation.bResolved && RelativeLocation.Value >= 0x08u)
+		? (RelativeLocation.Value - 0x08u)
+		: 0x17Cu;
+
+	auto Hex64 = [](uint64_t Val) -> std::string
+	{
+		char Buf[32]{};
+		std::snprintf(Buf, sizeof(Buf), "0x%llX", static_cast<unsigned long long>(Val));
+		return Buf;
+	};
+
+	const uint64_t WorldFuncIDA = Off::InSDK::World::GWorldFunc
+		? (0x100000000ULL + static_cast<uint64_t>(static_cast<uint32_t>(Off::InSDK::World::GWorldFunc)))
+		: 0ULL;
+	const uint64_t WorldDataIDA = Off::InSDK::World::GWorldData
+		? (0x100000000ULL + static_cast<uint64_t>(static_cast<uint32_t>(Off::InSDK::World::GWorldData)))
+		: (Off::InSDK::World::GWorld ? (0x100000000ULL + static_cast<uint64_t>(static_cast<uint32_t>(Off::InSDK::World::GWorld))) : 0ULL);
+	const int32 NameFuncRVA = Off::InSDK::NameArray::GNameFunc ? Off::InSDK::NameArray::GNameFunc : gPUBGGNameFuncRVA;
+	const int32 NameDataRVA = Off::InSDK::NameArray::GNameData ? Off::InSDK::NameArray::GNameData : Off::InSDK::NameArray::GNames;
+	const uint64_t NameFuncIDA = NameFuncRVA
+		? (0x100000000ULL + static_cast<uint64_t>(static_cast<uint32_t>(NameFuncRVA)))
+		: 0ULL;
+	const uint64_t NameDataIDA = NameDataRVA
+		? (0x100000000ULL + static_cast<uint64_t>(static_cast<uint32_t>(NameDataRVA)))
+		: 0ULL;
+
+	Out << "// Auto-generated by iOS-Dumper-7 (PubgOffset namespace format)\n";
+	Out << "// Bundle: " << Settings::Generator::BundleIdentifier << "\n";
+	Out << "// Dolphins.mm gWorld() / gName() addresses:\n";
+	Out << "//   gWorldaddr = " << Hex64(WorldFuncIDA) << ";\n";
+	Out << "//   gWorldData = " << Hex64(WorldDataIDA) << ";\n";
+	Out << "//   gNameaddr  = " << Hex64(NameFuncIDA) << ";\n";
+	Out << "//   gNameData  = " << Hex64(NameDataIDA) << ";\n";
+	Out << "#pragma once\n";
+	Out << "#include <stdio.h>\n";
+	Out << "#include <string>\n";
+	Out << "namespace PubgOffset {\n";
+	Out << "namespace Global {\n";
+	Out << "static constexpr long gWorldaddr = " << Hex64(WorldFuncIDA) << ";\n";
+	Out << "static constexpr long gWorldData = " << Hex64(WorldDataIDA) << ";\n";
+	Out << "static constexpr long gNameaddr  = " << Hex64(NameFuncIDA) << ";\n";
+	Out << "static constexpr long gNameData  = " << Hex64(NameDataIDA) << ";\n";
+	Out << "}\n";
+	Out << "int PlayerControllerOffset[3] = {" << Hex(NetDriver.Value) << ", " << Hex(ServerConnection.Value) << ", " << Hex(PlayerController.Value) << "}; // "
+		<< NetDriver.Source << ", " << ServerConnection.Source << ", " << PlayerController.Source << "\n";
+	Out << "namespace PlayerControllerParam {\n";
+	Out << "int SelfOffset = " << Hex(SelfOffset.Value) << "; // " << SelfOffset.Source << "\n";
+	Out << "int MouseOffset = " << Hex(MouseOffset.Value) << "; // " << MouseOffset.Source << "\n";
+	Out << "int CameraManagerOffset = " << Hex(CameraManagerOffset.Value) << "; // " << CameraManagerOffset.Source << "\n";
+	Out << "namespace CameraManagerParam{\n";
+	Out << "int PovOffset = " << Hex(ViewTarget.Value) << " + " << Hex(PovInner.Value) << "; // " << ViewTarget.Source << " + " << PovInner.Source << "\n";
+	Out << "}\n";
+	Out << "namespace ControllerFunction {\n";
+	Out << "int LineOfSightToOffset = " << Hex(LineOfSightTo.Value) << "; // " << LineOfSightTo.Source << "\n";
+	Out << "}\n";
+	Out << "}\n";
+	Out << "int ULevelOffset = " << Hex(ULevelOffset.Value) << "; // " << ULevelOffset.Source << "\n";
+	Out << "namespace ULevelParam {\n";
+	Out << "int ObjectArrayOffset = " << Hex(ObjectArrayOff) << "; // ULevel::Actors\n";
+	Out << "int ObjectCountOffset = " << Hex(ObjectCountOff) << "; // ULevel::Actors + 0x8\n";
+	Out << "}\n\n";
+
+	Out << "namespace ObjectParam {\n";
+	Out << "int ClassIdOffset = " << Hex(ClassIdOff) << "; // UObject::NamePrivate\n";
+	Out << "int ClassNameOffset = " << Hex(ClassNameOff) << "; // FNameEntry::AnsiName\n\n";
+
+	Out << "namespace PlayerFunction {\n";
+	Out << "int AddControllerYawInputOffset = " << Hex(AddYaw.Value) << "; // " << AddYaw.Source << "\n";
+	Out << "int AddControllerRollInputOffset = " << Hex(AddRoll.Value) << "; // " << AddRoll.Source << "\n";
+	Out << "int AddControllerPitchInputOffset = " << Hex(AddPitch.Value) << "; // " << AddPitch.Source << "\n";
+	Out << "}\n";
+	Out << "int StatusOffset = " << Hex(StatusOffset.Value) << "; // " << StatusOffset.Source << "\n";
+	Out << "int TeamOffset = " << Hex(TeamOffset.Value) << "; // " << TeamOffset.Source << "\n";
+	Out << "int NameOffset = " << Hex(NameOffset.Value) << "; // " << NameOffset.Source << "\n";
+	Out << "int RobotOffset = " << Hex(RobotOffset.Value) << "; // " << RobotOffset.Source << "\n";
+	Out << "int HpOffset = " << Hex(HpOffset.Value) << "; // " << HpOffset.Source << "\n";
+	Out << "int HpmaxOffset = " << Hex(HpmaxOffset.Value) << "; // " << HpmaxOffset.Source << "\n";
+	Out << "int DeadOffset = " << Hex(DeadOffset.Value) << "; // " << DeadOffset.Source << "\n\n";
+
+	Out << "int VehicleCommonComponentOffset = " << Hex(VehicleCommon.Value) << "; // " << VehicleCommon.Source << "\n";
+	Out << "int VehicleHPOffset = " << Hex(VehicleHP.Value) << "; // " << VehicleHP.Source << "\n";
+	Out << "int VehicleHPMaxOffset = " << Hex(VehicleHPMax.Value) << "; // " << VehicleHPMax.Source << "\n";
+	Out << "int VehicleFuelOffset = " << Hex(VehicleFuel.Value) << "; // " << VehicleFuel.Source << "\n";
+	Out << "int VehicleFuelMaxOffset = " << Hex(VehicleFuelMax.Value) << "; // " << VehicleFuelMax.Source << "\n\n";
+
+	Out << "int MoveCoordOffset = " << Hex(MoveCoordOffset.Value) << "; // " << MoveCoordOffset.Source << "\n";
+	Out << "int MeshOffset = " << Hex(MeshOffset.Value) << "; // " << MeshOffset.Source << "\n";
+	Out << "int boneCountOffset = " << Hex(BoneCountOffset.Value) << "; // " << BoneCountOffset.Source << "\n";
+	Out << "namespace MeshParam{\n";
+	Out << "int HumanOffset = " << Hex(HumanOffset) << "; // align16(" << RelativeScale3D.Source << " + 0xC)\n";
+	Out << "int BonesOffset = " << Hex(BonesOffset) << "; // " << MasterPose.Source << " + 0x8\n";
+	Out << "}\n";
+	Out << "int OpenFireOffset = " << Hex(OpenFireOffset.Value) << "; // " << OpenFireOffset.Source << "\n";
+	Out << "int OpenTheSightOffset = " << Hex(OpenTheSightOffset.Value) << "; // " << OpenTheSightOffset.Source << "\n";
+	Out << "int WeaponOneOffset = " << Hex(LastUpdateStatus.Value) << " + " << Hex(EquipWeaponInner.Value) << "; // " << LastUpdateStatus.Source << " + " << EquipWeaponInner.Source << "\n";
+	Out << "namespace WeaponParam{\n";
+	Out << "int MasterOffset = " << Hex(MasterOffset.Value) << "; // " << MasterOffset.Source << "\n";
+	Out << "int ShootModeOffset = " << Hex(ShootModeOffset.Value) << "; // " << ShootModeOffset.Source << "\n";
+	Out << "int WeaponAttrOffset = " << Hex(WeaponAttrOffset.Value) << "; // " << WeaponAttrOffset.Source << "\n";
+	Out << "namespace WeaponAttrParam{\n";
+	Out << "int BulletSpeedOffset = " << Hex(BulletSpeedOffset.Value) << "; // " << BulletSpeedOffset.Source << "\n";
+	Out << "int RecoilOffset = " << Hex(RecoilOffset.Value) << "; // " << RecoilOffset.Source << "\n";
+	Out << "}\n";
+	Out << "}\n";
+	Out << "int GoodsListOffset = " << Hex(GoodsListOffset.Value) << "; // " << GoodsListOffset.Source << "\n";
+	Out << "namespace GoodsListParam {\n";
+	Out << "int DataBase = " << Hex(GoodsDataBase.Value) << "; // " << GoodsDataBase.Source << "\n";
+	Out << "}\n";
+	Out << "int CoordOffset = " << Hex(CoordOffset.Value) << "; // " << CoordOffset.Source << "\n";
+	Out << "namespace CoordParam {\n";
+	Out << "int HeightOffset = " << Hex(BoundsExtentZOffset) << "; // " << RelativeLocation.Source << " - 0x8 (Bounds.BoxExtent.Z)\n";
+	Out << "int CoordOffset = " << Hex(BoundsOriginOffset) << "; // " << RelativeLocation.Source << " - 0x1C (Bounds.Origin)\n";
+	Out << "}\n";
+	Out << "}\n";
+	Out << "}\n";
+
+	Out.close();
+	LogSuccess("DumpPUBGOffsetNamespaceHeader: wrote %s", OutPath.string().c_str());
+}
+
 namespace
 {
 	struct FReportFunctionEntry
@@ -1917,14 +2228,21 @@ namespace
 		const uintptr_t GObjectsRVA = static_cast<uintptr_t>(Off::InSDK::ObjArray::GObjects) - 0x10;
 		const uintptr_t GObjects = ImageBase + GObjectsRVA;
 
+		const uint32_t NameFuncRVA = static_cast<uint32_t>(Off::InSDK::NameArray::GNameFunc ? Off::InSDK::NameArray::GNameFunc : gPUBGGNameFuncRVA);
+		const uint32_t NameDataRVA = static_cast<uint32_t>(Off::InSDK::NameArray::GNameData ? Off::InSDK::NameArray::GNameData : Off::InSDK::NameArray::GNames);
+		const uint32_t WorldFuncRVA = static_cast<uint32_t>(Off::InSDK::World::GWorldFunc);
+		const uint32_t WorldDataRVA = static_cast<uint32_t>(Off::InSDK::World::GWorldData ? Off::InSDK::World::GWorldData : Off::InSDK::World::GWorld);
+
 		Out << std::uppercase << std::hex << std::showbase;
 		Out << "gname = " << GNames << "\n";
 		Out << "gname_rva = " << GNamesRVA << "\n";
-		Out << "gNameaddr = " << (gPUBGGNameFuncRVA ? (0x100000000ULL + static_cast<uint64_t>(gPUBGGNameFuncRVA)) : 0ULL) << "\n";
-		Out << "gNameData = " << (GNamesRVA ? (0x100000000ULL + static_cast<uint64_t>(GNamesRVA)) : 0ULL) << "\n";
+		Out << "gNameaddr = " << (NameFuncRVA ? (0x100000000ULL + static_cast<uint64_t>(NameFuncRVA)) : 0ULL) << "\n";
+		Out << "gNameData = " << (NameDataRVA ? (0x100000000ULL + static_cast<uint64_t>(NameDataRVA)) : 0ULL) << "\n";
 		Out << "uobject = " << GObjects << "\n";
 		Out << "uobject_rva = " << GObjectsRVA << "\n";
 		Out << "gworld_rva = " << static_cast<uintptr_t>(Off::InSDK::World::GWorld) << "\n";
+		Out << "gWorldaddr = " << (WorldFuncRVA ? (0x100000000ULL + static_cast<uint64_t>(WorldFuncRVA)) : 0ULL) << "\n";
+		Out << "gWorldData = " << (WorldDataRVA ? (0x100000000ULL + static_cast<uint64_t>(WorldDataRVA)) : 0ULL) << "\n";
 		Out << "gworld_live = " << Off::InSDK::World::LiveWorld << "\n";
 		Out << "gengine_rva = " << static_cast<uintptr_t>(Off::InSDK::World::GEngine) << "\n";
 		Out << "gengine_viewport_off = " << static_cast<uintptr_t>(Off::InSDK::World::EngineGameViewport) << "\n";
@@ -1997,6 +2315,20 @@ namespace
 		Out << "GNames RVA      0x" << std::uppercase << std::hex << static_cast<uintptr_t>(Off::InSDK::NameArray::GNames) << std::dec << std::nouppercase << "\n";
 		Out << "GWorld RVA      0x" << std::uppercase << std::hex << static_cast<uintptr_t>(Off::InSDK::World::GWorld)
 			<< "   live: 0x" << Off::InSDK::World::LiveWorld << std::dec << std::nouppercase << "\n";
+		const uint32_t WorldFuncRVA = static_cast<uint32_t>(Off::InSDK::World::GWorldFunc);
+		const uint32_t WorldDataRVA = static_cast<uint32_t>(Off::InSDK::World::GWorldData ? Off::InSDK::World::GWorldData : Off::InSDK::World::GWorld);
+		const uint32_t NameFuncRVA  = static_cast<uint32_t>(Off::InSDK::NameArray::GNameFunc ? Off::InSDK::NameArray::GNameFunc : gPUBGGNameFuncRVA);
+		const uint32_t NameDataRVA  = static_cast<uint32_t>(Off::InSDK::NameArray::GNameData ? Off::InSDK::NameArray::GNameData : Off::InSDK::NameArray::GNames);
+		Out << "gWorldaddr/Data 0x" << std::uppercase << std::hex
+			<< (WorldFuncRVA ? (0x100000000ULL + static_cast<uint64_t>(WorldFuncRVA)) : 0ULL)
+			<< " / 0x"
+			<< (WorldDataRVA ? (0x100000000ULL + static_cast<uint64_t>(WorldDataRVA)) : 0ULL)
+			<< std::dec << std::nouppercase << "\n";
+		Out << "gNameaddr/Data  0x" << std::uppercase << std::hex
+			<< (NameFuncRVA ? (0x100000000ULL + static_cast<uint64_t>(NameFuncRVA)) : 0ULL)
+			<< " / 0x"
+			<< (NameDataRVA ? (0x100000000ULL + static_cast<uint64_t>(NameDataRVA)) : 0ULL)
+			<< std::dec << std::nouppercase << "\n";
 		Out << "GEngine RVA     0x" << std::uppercase << std::hex << static_cast<uintptr_t>(Off::InSDK::World::GEngine)
 			<< "   (GameViewport=0x" << Off::InSDK::World::EngineGameViewport
 			<< ", World=0x" << Off::InSDK::World::ViewportWorld << ")" << std::dec << std::nouppercase << "\n\n";
@@ -2012,6 +2344,7 @@ namespace
 		Out << ".cpp files in SDK/ folder:  " << CppCount << "\n";
 		Out << "Root SDK.hpp written:       " << (fs::exists(GameFolder / "SDK.hpp") ? "yes" : "no") << "\n";
 		Out << "PUBGOffsets.hpp written:    " << (fs::exists(GameFolder / "PUBGOffsets.hpp") ? "yes" : "no") << "\n";
+		Out << "pubg_offset.h written:      " << (fs::exists(GameFolder / "pubg_offset.h") ? "yes" : "no") << "\n";
 
 		Out.close();
 		LogSuccess("DumpLastStatusTxt: wrote %s", OutPath.string().c_str());

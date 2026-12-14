@@ -1,477 +1,571 @@
+#include <algorithm>
+#include <array>
 #include <format>
 #include <vector>
-#include <array>
-#include <algorithm>
 
 #include <cctype>
 
-#include "Unreal/ObjectArray.h"
-#include "Unreal/NameArray.h"
 #include "Generators/CppGenerator.h"
-#include "Wrappers/MemberWrappers.h"
 #include "Managers/MemberManager.h"
+#include "Unreal/NameArray.h"
+#include "Unreal/ObjectArray.h"
+#include "Wrappers/MemberWrappers.h"
 
-#include "Settings.h"
 #include "Platform.h"
+#include "Settings.h"
 
 #include "Menu/Logger.h"
 /*
  * SDK emit knobs that follow Settings.h's UEVERSION.
  *
- * UE  < 4.21 : FString chars are 32-bit on iOS  → emit `using TCHAR = wchar_t;`  + L"..." literals
- * UE >= 4.21 : FString chars are 16-bit         → emit `using TCHAR = char16_t;` + u"..." literals
+ * UE  < 4.21 : FString chars are 32-bit on iOS  → emit `using TCHAR = wchar_t;`
+ * + L"..." literals UE >= 4.21 : FString chars are 16-bit         → emit `using
+ * TCHAR = char16_t;` + u"..." literals
  *
  * See memory: dumper7-ue-version-layout-comparison.md
  */
 #if UEVERSION >= 421
-    constexpr const char* SDKTCharAlias        = "using TCHAR = char16_t;";
-    constexpr const char  SDKWideLiteralPrefix = 'u';
+constexpr const char *SDKTCharAlias = "using TCHAR = char16_t;";
+constexpr const char SDKWideLiteralPrefix = 'u';
 #else
-    constexpr const char* SDKTCharAlias        = "using TCHAR = wchar_t;";
-    constexpr const char  SDKWideLiteralPrefix = 'L';
+constexpr const char *SDKTCharAlias = "using TCHAR = wchar_t;";
+constexpr const char SDKWideLiteralPrefix = 'L';
 #endif
 
-constexpr std::string GetTypeFromSize(uint8 Size)
-{
-	switch (Size)
-	{
-	case 1:
-		return "uint8";
-	case 2:
-		return "uint16";
-	case 4:
-		return "uint32";
-	case 8:
-		return "uint64";
-	default:
-		return "INVALID_TYPE_SIZE_FOR_BIT_PADDING";
-	}
+constexpr std::string GetTypeFromSize(uint8 Size) {
+  switch (Size) {
+  case 1:
+    return "uint8";
+  case 2:
+    return "uint16";
+  case 4:
+    return "uint32";
+  case 8:
+    return "uint64";
+  default:
+    return "INVALID_TYPE_SIZE_FOR_BIT_PADDING";
+  }
 }
 
-std::string CppGenerator::MakeMemberString(const std::string& Type, const std::string& Name, std::string&& Comment)
-{
-	//<tab><--45 chars--><-------50 chars----->
-	//     Type          MemberName;           // Comment
-	int NumSpacesToComment;
+/* Running index for UnknownDataNN padding members (reset per struct). */
+static int32 gSDKGenUnknownIdx = 0;
 
-	if (Type.length() < 45)
-	{
-		NumSpacesToComment = 50;
-	}
-	else if ((Type.length() + Name.length()) > 95)
-	{
-		NumSpacesToComment = 1;
-	}
-	else
-	{
-		NumSpacesToComment = 50 - (Type.length() - 45);
-	}
+std::string CppGenerator::MakeMemberString(const std::string &Type,
+                                           const std::string &Name,
+                                           std::string &&Comment) {
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    /* <tab><type padded to 50> <name; padded to 57> // comment */
+    return std::format("\t{:<50} {:<57} // {}\n", Type, Name + ";",
+                       std::move(Comment));
+  }
 
-	return std::format("\t{:{}} {:{}} // {}\n", Type, 45, Name + ";", NumSpacesToComment, std::move(Comment));
+  //<tab><--45 chars--><-------50 chars----->
+  //     Type          MemberName;           // Comment
+  int NumSpacesToComment;
+
+  if (Type.length() < 45) {
+    NumSpacesToComment = 50;
+  } else if ((Type.length() + Name.length()) > 95) {
+    NumSpacesToComment = 1;
+  } else {
+    NumSpacesToComment = 50 - (Type.length() - 45);
+  }
+
+  return std::format("\t{:{}} {:{}} // {}\n", Type, 45, Name + ";",
+                     NumSpacesToComment, std::move(Comment));
 }
 
-std::string CppGenerator::MakeMemberStringWithoutName(const std::string& Type)
-{
-	return '\t' + Type + ";\n";
+std::string CppGenerator::MakeMemberStringWithoutName(const std::string &Type) {
+  return '\t' + Type + ";\n";
 }
 
-std::string CppGenerator::GetEffectiveFilePrefix()
-{
-	if (Settings::CppGenerator::FilePrefix && Settings::CppGenerator::FilePrefix[0] != '\0')
-		return Settings::CppGenerator::FilePrefix;
+std::string CppGenerator::GetEffectiveFilePrefix() {
+  if (Settings::CppGenerator::FilePrefix &&
+      Settings::CppGenerator::FilePrefix[0] != '\0')
+    return Settings::CppGenerator::FilePrefix;
 
-	return "";
+  if (Settings::Internal::bIsPUBGProfile)
+    return "PUBGM_";
+
+  return "";
 }
 
-std::string CppGenerator::GenerateBytePadding(const int32 Offset, const int32 PadSize, std::string&& Reason)
-{
-	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
-		return MakeMemberString("unsigned char", std::format("UnknownData_{:X}[0x{:X}]", Offset, PadSize), std::format("0x{:04X}(0x{:04X})({})", Offset, PadSize, std::move(Reason)));
+std::string CppGenerator::GenerateBytePadding(const int32 Offset,
+                                              const int32 PadSize,
+                                              std::string &&Reason) {
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
+    return MakeMemberString(
+        "unsigned char",
+        std::format("UnknownData{:02}[0x{:X}]", gSDKGenUnknownIdx++, PadSize),
+        std::format("0x{:04X}(0x{:04X}) MISSED OFFSET", Offset, PadSize));
 
-	return MakeMemberString("uint8", std::format("Pad_{:X}[0x{:X}]", Offset, PadSize), std::format("0x{:04X}(0x{:04X})({})", Offset, PadSize, std::move(Reason)));
+  return MakeMemberString("uint8",
+                          std::format("Pad_{:X}[0x{:X}]", Offset, PadSize),
+                          std::format("0x{:04X}(0x{:04X})({})", Offset, PadSize,
+                                      std::move(Reason)));
 }
 
-std::string CppGenerator::GenerateBitPadding(uint8 UnderlayingSizeBytes, const uint8 PrevBitPropertyEndBit, const int32 Offset, const int32 PadSize, std::string&& Reason)
-{
-	return MakeMemberString(GetTypeFromSize(UnderlayingSizeBytes), std::format("BitPad_{:X}_{:X} : {:d}", Offset, PrevBitPropertyEndBit, PadSize), std::format("0x{:04X}(0x{:04X})({})", Offset, UnderlayingSizeBytes, std::move(Reason)));
+std::string CppGenerator::GenerateBitPadding(uint8 UnderlayingSizeBytes,
+                                             const uint8 PrevBitPropertyEndBit,
+                                             const int32 Offset,
+                                             const int32 PadSize,
+                                             std::string &&Reason) {
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
+    return MakeMemberString(
+        "unsigned char",
+        std::format("UnknownData{:02} : {}", gSDKGenUnknownIdx++, PadSize),
+        std::format("0x{:04X}(0x{:04X})", Offset, UnderlayingSizeBytes));
+
+  return MakeMemberString(GetTypeFromSize(UnderlayingSizeBytes),
+                          std::format("BitPad_{:X}_{:X} : {:d}", Offset,
+                                      PrevBitPropertyEndBit, PadSize),
+                          std::format("0x{:04X}(0x{:04X})({})", Offset,
+                                      UnderlayingSizeBytes, std::move(Reason)));
 }
 
-std::string CppGenerator::GenerateMembers(const StructWrapper& Struct, const MemberManager& Members, int32 SuperSize, int32 SuperLastMemberEnd, int32 SuperAlign, int32 PackageIndex)
-{
-	constexpr uint64 EstimatedCharactersPerLine = 0xF0;
+std::string CppGenerator::GenerateMembers(
+    const StructWrapper &Struct, const MemberManager &Members, int32 SuperSize,
+    int32 SuperLastMemberEnd, int32 SuperAlign, int32 PackageIndex) {
+  constexpr uint64 EstimatedCharactersPerLine = 0xF0;
 
-	const bool bIsUnion = Struct.IsUnion();
+  const bool bIsUnion = Struct.IsUnion();
 
-	std::string OutMembers;
-	OutMembers.reserve(Members.GetNumMembers() * EstimatedCharactersPerLine);
+  std::string OutMembers;
+  OutMembers.reserve(Members.GetNumMembers() * EstimatedCharactersPerLine);
 
-	bool bEncounteredZeroSizedVariable = false;
-	bool bEncounteredStaticVariable = false;
-	bool bAddedSpaceZeroSized = false;
-	bool bAddedSpaceStatic = false;
+  bool bEncounteredZeroSizedVariable = false;
+  bool bEncounteredStaticVariable = false;
+  bool bAddedSpaceZeroSized = false;
+  bool bAddedSpaceStatic = false;
 
-	auto AddSpaceBetweenSticAndNormalMembers = [&](const PropertyWrapper& Member)
-	{
-		if (!bAddedSpaceStatic && bEncounteredZeroSizedVariable && !Member.IsZeroSizedMember()) [[unlikely]]
-		{
-			OutMembers += '\n';
-			bAddedSpaceZeroSized = true;
-		}
+  auto AddSpaceBetweenSticAndNormalMembers =
+      [&](const PropertyWrapper &Member) {
+        if (!bAddedSpaceStatic && bEncounteredZeroSizedVariable &&
+            !Member.IsZeroSizedMember()) [[unlikely]] {
+          OutMembers += '\n';
+          bAddedSpaceZeroSized = true;
+        }
 
-		if (!bAddedSpaceStatic && bEncounteredStaticVariable && !Member.IsStatic()) [[unlikely]]
-		{
-			OutMembers += '\n';
-			bAddedSpaceStatic = true;
-		}
+        if (!bAddedSpaceStatic && bEncounteredStaticVariable &&
+            !Member.IsStatic()) [[unlikely]] {
+          OutMembers += '\n';
+          bAddedSpaceStatic = true;
+        }
 
-		bEncounteredZeroSizedVariable = Member.IsZeroSizedMember();
-		bEncounteredStaticVariable = Member.IsStatic() && !Member.IsZeroSizedMember();
-	};
+        bEncounteredZeroSizedVariable = Member.IsZeroSizedMember();
+        bEncounteredStaticVariable =
+            Member.IsStatic() && !Member.IsZeroSizedMember();
+      };
 
-	bool bLastPropertyWasBitField = false;
+  constexpr bool bSDKGen = Settings::CppGenerator::bUseSDKGenFormat;
+  const bool bIsParamStruct = Struct.IsFunction();
+  if constexpr (bSDKGen)
+    gSDKGenUnknownIdx = 0;
 
-	int32 PrevPropertyEnd = SuperSize;
-	int32 PrevBitPropertyEnd = 0;
-	int32 PrevBitPropertyEndBit = 1;
+  bool bLastPropertyWasBitField = false;
 
-	uint8 PrevBitPropertySize = 0x1;
-	int32 PrevBitPropertyOffset = 0x0;
-	uint64 PrevNumBitsInUnderlayingType = 0x8;
+  int32 PrevPropertyEnd = SuperSize;
+  int32 PrevBitPropertyEnd = 0;
+  int32 PrevBitPropertyEndBit = 1;
 
-	const int32 SuperTrailingPaddingSize = SuperSize - SuperLastMemberEnd;
-	bool bIsFirstSizedMember = true;
+  uint8 PrevBitPropertySize = 0x1;
+  int32 PrevBitPropertyOffset = 0x0;
+  uint64 PrevNumBitsInUnderlayingType = 0x8;
 
-	for (const PropertyWrapper& Member : Members.IterateMembers())
-	{
-		AddSpaceBetweenSticAndNormalMembers(Member);
+  const int32 SuperTrailingPaddingSize = SuperSize - SuperLastMemberEnd;
+  bool bIsFirstSizedMember = true;
 
-		const int32 MemberOffset = Member.GetOffset();
-		const int32 MemberSize = Member.GetSize();
+  for (const PropertyWrapper &Member : Members.IterateMembers()) {
+    AddSpaceBetweenSticAndNormalMembers(Member);
 
-		const int32 CurrentPropertyEnd = MemberOffset + MemberSize;
+    const int32 MemberOffset = Member.GetOffset();
+    const int32 MemberSize = Member.GetSize();
 
-		std::string Comment = std::format("0x{:04X}(0x{:04X})({})", MemberOffset, MemberSize, Member.GetFlagsOrCustomComment());
+    const int32 CurrentPropertyEnd = MemberOffset + MemberSize;
 
-		const bool bIsBitField = Member.IsBitField();
+    std::string Comment =
+        std::format("0x{:04X}(0x{:04X})({})", MemberOffset, MemberSize,
+                    Member.GetFlagsOrCustomComment());
 
-		/* Padding between two bitfields at different byte-offsets */
-		if (CurrentPropertyEnd > PrevPropertyEnd && bLastPropertyWasBitField && bIsBitField && PrevBitPropertyEndBit < PrevNumBitsInUnderlayingType && !bIsUnion)
-		{
-			OutMembers += GenerateBitPadding(PrevBitPropertySize, PrevBitPropertyEndBit, PrevBitPropertyOffset, PrevNumBitsInUnderlayingType - PrevBitPropertyEndBit, "Fixing Bit-Field Size For New Byte [ Dumper-7 ]");
-			PrevBitPropertyEndBit = 0;
-		}
+    if constexpr (bSDKGen) {
+      const std::string FlagsText = Member.GetFlagsOrCustomComment();
+      if (bIsParamStruct)
+        Comment = FlagsText.empty() ? std::string() : std::format("({})", FlagsText);
+      else if (FlagsText.empty())
+        Comment = std::format("0x{:04X}(0x{:04X})", MemberOffset, MemberSize);
+      else if (Member.IsUnrealProperty())
+        Comment = std::format("0x{:04X}(0x{:04X}) ({})", MemberOffset,
+                              MemberSize, FlagsText);
+      else
+        Comment = std::format("0x{:04X}(0x{:04X}) {}", MemberOffset,
+                              MemberSize, FlagsText);
+    }
 
-		if (MemberOffset > PrevPropertyEnd && !bIsUnion)
-			OutMembers += GenerateBytePadding(PrevPropertyEnd, MemberOffset - PrevPropertyEnd, "Fixing Size After Last Property [ Dumper-7 ]");
+    const bool bIsBitField = Member.IsBitField();
 
-		bIsFirstSizedMember = Member.IsZeroSizedMember() || Member.IsStatic();
+    /* Padding between two bitfields at different byte-offsets */
+    if (!bSDKGen && CurrentPropertyEnd > PrevPropertyEnd &&
+        bLastPropertyWasBitField && bIsBitField &&
+        PrevBitPropertyEndBit < PrevNumBitsInUnderlayingType && !bIsUnion) {
+      OutMembers += GenerateBitPadding(
+          PrevBitPropertySize, PrevBitPropertyEndBit, PrevBitPropertyOffset,
+          PrevNumBitsInUnderlayingType - PrevBitPropertyEndBit,
+          "Fixing Bit-Field Size For New Byte [ Dumper-7 ]");
+      PrevBitPropertyEndBit = 0;
+    }
 
-		if (bIsBitField)
-		{
-			const uint8 BitFieldIndex = Member.GetBitIndex();
-			const uint8 BitSize = Member.GetBitCount();
+    if (MemberOffset > PrevPropertyEnd && !bIsUnion && !(bSDKGen && bIsParamStruct))
+      OutMembers +=
+          GenerateBytePadding(PrevPropertyEnd, MemberOffset - PrevPropertyEnd,
+                              "Fixing Size After Last Property [ Dumper-7 ]");
 
-			if (CurrentPropertyEnd > PrevPropertyEnd)
-				PrevBitPropertyEndBit = 0x0;
+    bIsFirstSizedMember = Member.IsZeroSizedMember() || Member.IsStatic();
 
-			std::string BitfieldInfoComment = std::format("BitIndex: 0x{:02X}, PropSize: 0x{:04X} ({})", BitFieldIndex, MemberSize, Member.GetFlagsOrCustomComment());
-			Comment = std::format("0x{:04X}(0x{:04X})({})", MemberOffset, MemberSize, BitfieldInfoComment);
+    if (bIsBitField) {
+      const uint8 BitFieldIndex = Member.GetBitIndex();
+      const uint8 BitSize = Member.GetBitCount();
 
-			if (PrevBitPropertyEnd < MemberOffset)
-				PrevBitPropertyEndBit = 0;
+      if (CurrentPropertyEnd > PrevPropertyEnd)
+        PrevBitPropertyEndBit = 0x0;
 
-			if (PrevBitPropertyEndBit < BitFieldIndex && !bIsUnion)
-				OutMembers += GenerateBitPadding(MemberSize, PrevBitPropertyEndBit, MemberOffset, BitFieldIndex - PrevBitPropertyEndBit, "Fixing Bit-Field Size Between Bits [ Dumper-7 ]");
+      std::string BitfieldInfoComment = std::format(
+          "BitIndex: 0x{:02X}, PropSize: 0x{:04X} ({})", BitFieldIndex,
+          MemberSize, Member.GetFlagsOrCustomComment());
+      if constexpr (!bSDKGen)
+        Comment = std::format("0x{:04X}(0x{:04X})({})", MemberOffset,
+                              MemberSize, BitfieldInfoComment);
 
-			PrevBitPropertyEndBit = BitFieldIndex + BitSize;
-			PrevBitPropertyEnd = MemberOffset  + MemberSize;
+      if (PrevBitPropertyEnd < MemberOffset)
+        PrevBitPropertyEndBit = 0;
 
-			PrevBitPropertySize = MemberSize;
-			PrevBitPropertyOffset = MemberOffset;
+      if (PrevBitPropertyEndBit < BitFieldIndex && !bIsUnion)
+        OutMembers += GenerateBitPadding(
+            MemberSize, PrevBitPropertyEndBit, MemberOffset,
+            BitFieldIndex - PrevBitPropertyEndBit,
+            "Fixing Bit-Field Size Between Bits [ Dumper-7 ]");
 
-			PrevNumBitsInUnderlayingType = (MemberSize * 0x8ull);
-		}
+      PrevBitPropertyEndBit = BitFieldIndex + BitSize;
+      PrevBitPropertyEnd = MemberOffset + MemberSize;
 
-		bLastPropertyWasBitField = bIsBitField;
+      PrevBitPropertySize = MemberSize;
+      PrevBitPropertyOffset = MemberOffset;
 
-		if (!Member.IsStatic()) [[likely]]
-			PrevPropertyEnd = MemberOffset + (MemberSize * Member.GetArrayDim());
+      PrevNumBitsInUnderlayingType = (MemberSize * 0x8ull);
+    }
 
-		std::string MemberName = Member.GetName();
+    bLastPropertyWasBitField = bIsBitField;
 
-		if (Member.GetArrayDim() > 1)
-		{
-			MemberName += std::format("[0x{:X}]", Member.GetArrayDim());
-		}
-		else if (bIsBitField)
-		{
-			MemberName += (" : " + std::to_string(Member.GetBitCount()));
-		}
+    if (!Member.IsStatic()) [[likely]]
+      PrevPropertyEnd = MemberOffset + (MemberSize * Member.GetArrayDim());
 
-		if (Member.HasDefaultValue()) [[unlikely]]
-			MemberName += (" = " + Member.GetDefaultValue());
+    std::string MemberName = Member.GetName();
 
-		const bool bAllowForConstPtrMembers = Struct.IsFunction();
+    if (Member.GetArrayDim() > 1) {
+      MemberName += std::format("[0x{:X}]", Member.GetArrayDim());
+    } else if (bIsBitField) {
+      MemberName += (" : " + std::to_string(Member.GetBitCount()));
+    }
 
-		/* using directives */
-		if (Member.IsZeroSizedMember()) [[unlikely]]
-		{
-			OutMembers += MakeMemberStringWithoutName(GetMemberTypeString(Member, PackageIndex, bAllowForConstPtrMembers));
-		}
-		else [[likely]]
-		{
-			OutMembers += MakeMemberString(GetMemberTypeString(Member, PackageIndex, bAllowForConstPtrMembers), MemberName, std::move(Comment));
-		}
-	}
+    if (Member.HasDefaultValue()) [[unlikely]]
+      MemberName += (" = " + Member.GetDefaultValue());
 
-	const int32 MissingByteCount = Struct.GetUnalignedSize() - PrevPropertyEnd;
+    const bool bAllowForConstPtrMembers = Struct.IsFunction();
 
-	if (MissingByteCount > 0x0 /* >=Struct.GetAlignment()*/)
-		OutMembers += GenerateBytePadding(PrevPropertyEnd, MissingByteCount, "Fixing Struct Size After Last Property [ Dumper-7 ]");
+    /* using directives */
+    if (Member.IsZeroSizedMember()) [[unlikely]] {
+      OutMembers += MakeMemberStringWithoutName(
+          GetMemberTypeString(Member, PackageIndex, bAllowForConstPtrMembers));
+    } else [[likely]] {
+      OutMembers += MakeMemberString(
+          GetMemberTypeString(Member, PackageIndex, bAllowForConstPtrMembers),
+          MemberName, std::move(Comment));
+    }
+  }
 
-	return OutMembers;
+  const int32 MissingByteCount = Struct.GetUnalignedSize() - PrevPropertyEnd;
+
+  if (MissingByteCount > 0x0 /* >=Struct.GetAlignment()*/ &&
+      !(bSDKGen && bIsParamStruct))
+    OutMembers += GenerateBytePadding(
+        PrevPropertyEnd, MissingByteCount,
+        "Fixing Struct Size After Last Property [ Dumper-7 ]");
+
+  return OutMembers;
 }
 
-CppGenerator::FunctionInfo CppGenerator::GenerateFunctionInfo(const FunctionWrapper& Func)
-{
-	FunctionInfo RetFuncInfo;
+CppGenerator::FunctionInfo
+CppGenerator::GenerateFunctionInfo(const FunctionWrapper &Func) {
+  FunctionInfo RetFuncInfo;
 
-	if (Func.IsPredefined())
-	{
-		RetFuncInfo.RetType = Func.GetPredefFuncReturnType();
-		RetFuncInfo.FuncNameWithParams = Func.GetPredefFuncNameWithParams();
+  if (Func.IsPredefined()) {
+    RetFuncInfo.RetType = Func.GetPredefFuncReturnType();
+    RetFuncInfo.FuncNameWithParams = Func.GetPredefFuncNameWithParams();
 
-		return RetFuncInfo;
-	}
+    return RetFuncInfo;
+  }
 
-	MemberManager FuncParams = Func.GetMembers();
+  MemberManager FuncParams = Func.GetMembers();
 
-	RetFuncInfo.FuncFlags = Func.GetFunctionFlags();
-	RetFuncInfo.bIsReturningVoid = true;
-	RetFuncInfo.RetType = "void";
-	RetFuncInfo.FuncNameWithParams = Func.GetName() + "(";
+  RetFuncInfo.FuncFlags = Func.GetFunctionFlags();
+  RetFuncInfo.bIsReturningVoid = true;
+  RetFuncInfo.RetType = "void";
+  RetFuncInfo.FuncNameWithParams = Func.GetName() + "(";
 
-	bool bIsFirstParam = true;
+  bool bIsFirstParam = true;
 
-	RetFuncInfo.UnrealFuncParams.reserve(5);
+  RetFuncInfo.UnrealFuncParams.reserve(5);
 
-	for (const PropertyWrapper& Param : FuncParams.IterateMembers())
-	{
-		if (!Param.HasPropertyFlags(EPropertyFlags::Parm))
-			continue;
+  for (const PropertyWrapper &Param : FuncParams.IterateMembers()) {
+    if (!Param.HasPropertyFlags(EPropertyFlags::Parm))
+      continue;
 
-		std::string Type = GetMemberTypeString(Param);
+    std::string Type = GetMemberTypeString(Param);
 
-		const bool bIsConst = Param.HasPropertyFlags(EPropertyFlags::ConstParm);
+    const bool bIsConst = Param.HasPropertyFlags(EPropertyFlags::ConstParm);
 
-		ParamInfo PInfo;
+    ParamInfo PInfo;
 
-		const bool bIsRef = Param.HasPropertyFlags(EPropertyFlags::ReferenceParm);
-		const bool bIsOut = bIsRef || Param.HasPropertyFlags(EPropertyFlags::OutParm);
-		const bool bIsRet = Param.IsReturnParam();
+    const bool bIsRef = Param.HasPropertyFlags(EPropertyFlags::ReferenceParm);
+    const bool bIsOut =
+        bIsRef || Param.HasPropertyFlags(EPropertyFlags::OutParm);
+    const bool bIsRet = Param.IsReturnParam();
 
-		if (bIsConst && (!bIsOut || bIsRef || bIsRet))
-			Type = "const " + Type;
+    if (bIsConst && (!bIsOut || bIsRef || bIsRet))
+      Type = "const " + Type;
 
-		if (Param.IsReturnParam())
-		{
-			RetFuncInfo.RetType = Type;
-			RetFuncInfo.bIsReturningVoid = false;
+    if (Param.IsReturnParam()) {
+      RetFuncInfo.RetType = Type;
+      RetFuncInfo.bIsReturningVoid = false;
 
-			PInfo.PropFlags = Param.GetPropertyFlags();
-			PInfo.bIsConst = false;
-			PInfo.Name = Param.GetName();
-			PInfo.Type = Type;
-			PInfo.bIsRetParam = true;
-			RetFuncInfo.UnrealFuncParams.push_back(PInfo);
-			continue;
-		}
+      PInfo.PropFlags = Param.GetPropertyFlags();
+      PInfo.bIsConst = false;
+      PInfo.Name = Param.GetName();
+      PInfo.Type = Type;
+      PInfo.bIsRetParam = true;
+      RetFuncInfo.UnrealFuncParams.push_back(PInfo);
+      continue;
+    }
 
-		const bool bIsMoveType = Param.IsType(EClassCastFlags::StructProperty | EClassCastFlags::ArrayProperty | EClassCastFlags::StrProperty | EClassCastFlags::TextProperty | EClassCastFlags::MapProperty | EClassCastFlags::SetProperty);
+    const bool bIsMoveType = Param.IsType(
+        EClassCastFlags::StructProperty | EClassCastFlags::ArrayProperty |
+        EClassCastFlags::StrProperty | EClassCastFlags::TextProperty |
+        EClassCastFlags::MapProperty | EClassCastFlags::SetProperty);
 
-		if (bIsOut)
-			Type += bIsRef ? '&' : '*';
+    if (bIsOut)
+      Type += bIsRef ? '&' : '*';
 
-		if (!bIsOut && !bIsRef && bIsMoveType)
-		{
-			Type += "&";
+    if (!bIsOut && !bIsRef && bIsMoveType) {
+      Type += "&";
 
-			if (!bIsConst)
-				Type = "const " + Type;
-		}
+      if (!bIsConst)
+        Type = "const " + Type;
+    }
 
-		std::string ParamName = Param.GetName();
+    std::string ParamName = Param.GetName();
 
-		PInfo.bIsOutPtr = bIsOut && !bIsRef;
-		PInfo.bIsOutRef = bIsOut && bIsRef;
-		PInfo.bIsMoveParam = bIsMoveType;
-		PInfo.bIsRetParam = false;
-		PInfo.bIsConst = bIsConst;
-		PInfo.PropFlags = Param.GetPropertyFlags();
-		PInfo.Name = ParamName;
-		PInfo.Type = Type;
-		RetFuncInfo.UnrealFuncParams.push_back(PInfo);
+    PInfo.bIsOutPtr = bIsOut && !bIsRef;
+    PInfo.bIsOutRef = bIsOut && bIsRef;
+    PInfo.bIsMoveParam = bIsMoveType;
+    PInfo.bIsRetParam = false;
+    PInfo.bIsConst = bIsConst;
+    PInfo.PropFlags = Param.GetPropertyFlags();
+    PInfo.Name = ParamName;
+    PInfo.Type = Type;
+    RetFuncInfo.UnrealFuncParams.push_back(PInfo);
 
-		if (!bIsFirstParam)
-			RetFuncInfo.FuncNameWithParams += ", ";
+    if (!bIsFirstParam)
+      RetFuncInfo.FuncNameWithParams += ", ";
 
-		RetFuncInfo.FuncNameWithParams += Type + " " + ParamName;
+    RetFuncInfo.FuncNameWithParams += Type + " " + ParamName;
 
-		bIsFirstParam = false;
-	}
+    bIsFirstParam = false;
+  }
 
-	RetFuncInfo.FuncNameWithParams += ")";
+  RetFuncInfo.FuncNameWithParams += ")";
 
-	return RetFuncInfo;
+  return RetFuncInfo;
 }
 
-std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, const std::string& StructName, StreamType& FunctionFile, StreamType& ParamFile, StreamType& AssertionFile)
-{
-	namespace CppSettings = Settings::CppGenerator;
+std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper &Func,
+                                                 const std::string &StructName,
+                                                 StreamType &FunctionFile,
+                                                 StreamType &ParamFile,
+                                                 StreamType &AssertionFile) {
+  namespace CppSettings = Settings::CppGenerator;
 
-	std::string InHeaderFunctionText;
+  std::string InHeaderFunctionText;
 
-	FunctionInfo FuncInfo = GenerateFunctionInfo(Func);
+  FunctionInfo FuncInfo = GenerateFunctionInfo(Func);
 
-	const bool bHasInlineBody = Func.HasInlineBody();
-	const std::string TemplateText = (bHasInlineBody && Func.HasCustomTemplateText() ? (Func.GetPredefFunctionCustomTemplateText() + "\n\t") : "");
+  const bool bHasInlineBody = Func.HasInlineBody();
+  const std::string TemplateText =
+      (bHasInlineBody && Func.HasCustomTemplateText()
+           ? (Func.GetPredefFunctionCustomTemplateText() + "\n\t")
+           : "");
 
-	const bool bIsConstFunc = Func.IsConst() && !Func.IsStatic();
+  const bool bIsConstFunc =
+      Func.IsConst() && !Func.IsStatic() &&
+      (!CppSettings::bUseSDKGenFormat || Func.IsPredefined());
 
-	// Function declaration and inline-body generation
-	InHeaderFunctionText += std::format("\t{}{}{}{}{}{}", TemplateText, (Func.IsStatic() ? "static " : ""), FuncInfo.RetType, (FuncInfo.RetType.empty() ? "" : " "), FuncInfo.FuncNameWithParams, bIsConstFunc ? " const" : "");
-	InHeaderFunctionText += (bHasInlineBody ? ("\n\t" + Func.GetPredefFunctionInlineBody()) : ";") + "\n";
+  // Function declaration and inline-body generation
+  InHeaderFunctionText += std::format(
+      "\t{}{}{}{}{}{}", TemplateText, (Func.IsStatic() ? "static " : ""),
+      FuncInfo.RetType, (FuncInfo.RetType.empty() ? "" : " "),
+      FuncInfo.FuncNameWithParams, bIsConstFunc ? " const" : "");
+  InHeaderFunctionText +=
+      (bHasInlineBody ? ("\n\t" + Func.GetPredefFunctionInlineBody()) : ";") +
+      "\n";
 
-	if (bHasInlineBody)
-		return InHeaderFunctionText;
+  if (bHasInlineBody)
+    return InHeaderFunctionText;
 
-	if (Func.IsPredefined())
-	{
-		std::string CustomComment = Func.GetPredefFunctionCustomComment();
+  if (Func.IsPredefined()) {
+    std::string CustomComment = Func.GetPredefFunctionCustomComment();
 
-		FunctionFile << std::format(R"(
+    FunctionFile << std::format(
+        R"(
 // Predefined Function
 {}
 {}{}{}::{}{}
 {}
 
-)"
-, !CustomComment.empty() ? ("// " + CustomComment + '\n') : ""
-, Func.GetPredefFuncReturnType()
-, Func.GetPredefFuncReturnType().empty() ? "" : " "
-, StructName
-, Func.GetPredefFuncNameWithParamsForCppFile()
-, bIsConstFunc ? " const" : ""
-, Func.GetPredefFunctionBody());
+)",
+        !CustomComment.empty() ? ("// " + CustomComment + '\n') : "",
+        Func.GetPredefFuncReturnType(),
+        Func.GetPredefFuncReturnType().empty() ? "" : " ", StructName,
+        Func.GetPredefFuncNameWithParamsForCppFile(),
+        bIsConstFunc ? " const" : "", Func.GetPredefFunctionBody());
 
-		return InHeaderFunctionText;
-	}
+    return InHeaderFunctionText;
+  }
 
-	std::string ParamStructName = CppSettings::bUseSDKGenFormat
-		? (StructName + "_" + Func.GetName() + "_Params")
-		: Func.GetParamStructName();
+  std::string ParamStructName =
+      CppSettings::bUseSDKGenFormat
+          ? (StructName + "_" + Func.GetName() + "_Params")
+          : Func.GetParamStructName();
 
-	// Parameter struct generation for unreal-functions
-	if (!Func.IsPredefined() && (CppSettings::bUseSDKGenFormat || Func.GetParamStructSize() > 0x0))
-		GenerateStruct(Func.AsStruct(), ParamFile, FunctionFile, ParamFile, AssertionFile, -1, ParamStructName);
+  // Parameter struct generation for unreal-functions
+  if (!Func.IsPredefined() &&
+      (CppSettings::bUseSDKGenFormat || Func.GetParamStructSize() > 0x0))
+    GenerateStruct(Func.AsStruct(), ParamFile, FunctionFile, ParamFile,
+                   AssertionFile, -1, ParamStructName);
 
-	const std::string ParamVarName = CppSettings::bUseSDKGenFormat ? "params" : "Parms";
+  const std::string ParamVarName =
+      CppSettings::bUseSDKGenFormat ? "params" : "Parms";
 
-	std::string ParamVarCreationString = CppSettings::bUseSDKGenFormat
-		? std::format("\n\t{} params;\n", ParamStructName)
-		: std::format(R"(
+  std::string ParamVarCreationString =
+      CppSettings::bUseSDKGenFormat
+          ? std::format("\n\t{} params;\n", ParamStructName)
+          : std::format(
+                R"(
 	{}{} Parms{{}};
-)", CppSettings::ParamNamespaceName ? std::format("{}::", CppSettings::ParamNamespaceName) : "", ParamStructName);
+)",
+                CppSettings::ParamNamespaceName
+                    ? std::format("{}::", CppSettings::ParamNamespaceName)
+                    : "",
+                ParamStructName);
 
-	constexpr const char* StoreFunctionFlagsString = R"(
+  constexpr const char *StoreFunctionFlagsString = R"(
 	auto Flgs = Func->FunctionFlags;
 	Func->FunctionFlags |= 0x400;
 )";
 
-	std::string ParamDescriptionCommentString = "// Parameters:\n";
-	std::string ParamAssignments;
-	std::string OutPtrAssignments;
-	std::string OutRefAssignments;
+  std::string ParamDescriptionCommentString = "// Parameters:\n";
+  std::string ParamAssignments;
+  std::string OutPtrAssignments;
+  std::string OutRefAssignments;
 
-	const bool bHasParams = !FuncInfo.UnrealFuncParams.empty();
-	bool bHasParamsToInit = false;
-	bool bHasOutPtrParamsToInit = false;
-	bool bHasOutRefParamsToInit = false;
+  const bool bHasParams = !FuncInfo.UnrealFuncParams.empty();
+  bool bHasParamsToInit = false;
+  bool bHasOutPtrParamsToInit = false;
+  bool bHasOutRefParamsToInit = false;
 
-	for (const ParamInfo& PInfo : FuncInfo.UnrealFuncParams)
-	{
-		ParamDescriptionCommentString += std::format("// {:{}}{:{}}({})\n", PInfo.Type, 40, PInfo.Name, 55, StringifyPropertyFlags(PInfo.PropFlags));
+  for (const ParamInfo &PInfo : FuncInfo.UnrealFuncParams) {
+    ParamDescriptionCommentString +=
+        CppSettings::bUseSDKGenFormat
+            ? std::format("// {:<31}{:<31}({})\n", PInfo.Type, PInfo.Name,
+                          StringifyPropertyFlags(PInfo.PropFlags))
+            : std::format("// {:{}}{:{}}({})\n", PInfo.Type, 40, PInfo.Name, 55,
+                          StringifyPropertyFlags(PInfo.PropFlags));
 
-		if (PInfo.bIsRetParam)
-			continue;
+    if (PInfo.bIsRetParam)
+      continue;
 
-		if (PInfo.bIsOutPtr)
-		{
-			OutPtrAssignments += !PInfo.bIsMoveParam ? std::format(R"(
+    if (PInfo.bIsOutPtr) {
+      OutPtrAssignments += !PInfo.bIsMoveParam
+                               ? std::format(R"(
 
 	if ({0} != nullptr)
-		*{0} = {1}.{0};)", PInfo.Name, ParamVarName) : std::format(R"(
+		*{0} = {1}.{0};)",
+                                             PInfo.Name, ParamVarName)
+                               : std::format(R"(
 
 	if ({0} != nullptr)
-		*{0} = std::move({1}.{0});)", PInfo.Name, ParamVarName);
-			bHasOutPtrParamsToInit = true;
-		}
-		else
-		{
-			ParamAssignments += PInfo.bIsMoveParam
-				? std::format("\t{1}.{0} = std::move({0});\n", PInfo.Name, ParamVarName)
-				: std::format("\t{1}.{0} = {0};\n", PInfo.Name, ParamVarName);
-			bHasParamsToInit = true;
-		}
+		*{0} = std::move({1}.{0});)",
+                                             PInfo.Name, ParamVarName);
+      bHasOutPtrParamsToInit = true;
+    } else {
+      ParamAssignments +=
+          PInfo.bIsMoveParam
+              ? std::format("\t{1}.{0} = std::move({0});\n", PInfo.Name,
+                            ParamVarName)
+              : std::format("\t{1}.{0} = {0};\n", PInfo.Name, ParamVarName);
+      bHasParamsToInit = true;
+    }
 
-		if (PInfo.bIsOutRef && !PInfo.bIsConst)
-		{
-			OutRefAssignments += PInfo.bIsMoveParam
-				? std::format("\n\t{0} = std::move({1}.{0});", PInfo.Name, ParamVarName)
-				: std::format("\n\t{0} = {1}.{0};", PInfo.Name, ParamVarName);
-			bHasOutRefParamsToInit = true;
-		}
-	}
+    if (PInfo.bIsOutRef && !PInfo.bIsConst) {
+      OutRefAssignments +=
+          PInfo.bIsMoveParam
+              ? std::format("\n\t{0} = std::move({1}.{0});", PInfo.Name,
+                            ParamVarName)
+              : std::format("\n\t{0} = {1}.{0};", PInfo.Name, ParamVarName);
+      bHasOutRefParamsToInit = true;
+    }
+  }
 
-	ParamAssignments = '\n' + ParamAssignments;
-	OutRefAssignments = '\n' + OutRefAssignments;
+  ParamAssignments = CppSettings::bUseSDKGenFormat ? ParamAssignments
+                                                   : ('\n' + ParamAssignments);
+  OutRefAssignments = '\n' + OutRefAssignments;
 
-	constexpr const char* RestoreFunctionFlagsString = R"(
+  constexpr const char *RestoreFunctionFlagsString = R"(
 
 	Func->FunctionFlags = Flgs;)";
 
-	const std::string ReturnValueString = std::format("\n\n\treturn {}.ReturnValue;", ParamVarName);
+  const std::string ReturnValueString =
+      std::format("\n\n\treturn {}.ReturnValue;", ParamVarName);
 
-	UEFunction UnrealFunc = Func.GetUnrealFunction();
+  UEFunction UnrealFunc = Func.GetUnrealFunction();
 
-	const bool bIsNativeFunc = Func.HasFunctionFlag(EFunctionFlags::Native);
+  const bool bIsNativeFunc = Func.HasFunctionFlag(EFunctionFlags::Native);
 
-	static auto PrefixQuotsWithBackslash = [](std::string&& Str) -> std::string
-	{
-		for (int i = 0; i < Str.size(); i++)
-		{
-			if (Str[i] == '"')
-			{
-				Str.insert(i, "\\");
-				i++;
-			}
-		}
+  static auto PrefixQuotsWithBackslash = [](std::string &&Str) -> std::string {
+    for (int i = 0; i < Str.size(); i++) {
+      if (Str[i] == '"') {
+        Str.insert(i, "\\");
+        i++;
+      }
+    }
 
-		return Str;
-	};
+    return Str;
+  };
 
-	if constexpr (CppSettings::bUseSDKGenFormat)
-	{
-		std::string FixedFullName = PrefixQuotsWithBackslash(UnrealFunc.GetFullName());
-		std::string FullNameLit = CppSettings::XORString
-			? std::format("{}(\"{}\")", CppSettings::XORString, FixedFullName)
-			: std::format("\"{}\"", FixedFullName);
+  if constexpr (CppSettings::bUseSDKGenFormat) {
+    std::string FixedFullName =
+        PrefixQuotsWithBackslash(UnrealFunc.GetFullName());
+    std::string FullNameLit =
+        CppSettings::XORString
+            ? std::format("{}(\"{}\")", CppSettings::XORString, FixedFullName)
+            : std::format("\"{}\"", FixedFullName);
 
-		const std::string InvokeTarget = Func.IsStatic()
-			? "\tstatic auto defaultObj = StaticClass()->ClassDefaultObject;\n\tdefaultObj->ProcessEvent(pFunc, &params);"
-			: "\tUObject *currentObj = (UObject *) this;\n\tcurrentObj->ProcessEvent(pFunc, &params);";
+    const std::string InvokeTarget =
+        Func.IsStatic() ? "\tstatic auto defaultObj = "
+                          "StaticClass()->ClassDefaultObject;\n\tdefaultObj->"
+                          "ProcessEvent(pFunc, &params);"
+                        : "\tUObject *currentObj = (UObject *) "
+                          "this;\n\tcurrentObj->ProcessEvent(pFunc, &params);";
 
-		std::string FunctionImplementation = std::format(R"(
+    std::string FunctionImplementation = std::format(
+        R"(
 // {}
 // ({})
 {}
@@ -479,7 +573,7 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 {{
 	static UFunction *pFunc = 0;
 	if (!pFunc)
-		pFunc = UObject::FindObject<UFunction>({});
+		pFunc  = UObject::FindObject<UFunction>({});
 {}{}
 	auto flags = pFunc->FunctionFlags;
 	pFunc->FunctionFlags |= 0x400;
@@ -489,30 +583,28 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 	pFunc->FunctionFlags = flags;{}{}{}
 }}
 
-)", UnrealFunc.GetFullName()
-, StringifyFunctionFlags(FuncInfo.FuncFlags)
-, bHasParams ? ParamDescriptionCommentString : ""
-, FuncInfo.RetType
-, StructName
-, FuncInfo.FuncNameWithParams
-, bIsConstFunc ? " const" : ""
-, FullNameLit
-, ParamVarCreationString
-, bHasParamsToInit ? ParamAssignments : ""
-, InvokeTarget
-, bHasOutRefParamsToInit ? OutRefAssignments : ""
-, bHasOutPtrParamsToInit ? OutPtrAssignments : ""
-, !FuncInfo.bIsReturningVoid ? ReturnValueString : "");
+)",
+        UnrealFunc.GetFullName(), StringifyFunctionFlags(FuncInfo.FuncFlags),
+        bHasParams ? ParamDescriptionCommentString : "", FuncInfo.RetType,
+        StructName, FuncInfo.FuncNameWithParams, bIsConstFunc ? " const" : "",
+        FullNameLit, ParamVarCreationString,
+        bHasParamsToInit ? ParamAssignments : "", InvokeTarget,
+        bHasOutRefParamsToInit ? OutRefAssignments : "",
+        bHasOutPtrParamsToInit ? OutPtrAssignments : "",
+        !FuncInfo.bIsReturningVoid ? ReturnValueString : "");
 
-		FunctionFile << FunctionImplementation;
-		return InHeaderFunctionText;
-	}
+    FunctionFile << FunctionImplementation;
+    return InHeaderFunctionText;
+  }
 
-	std::string FixedOuterName = PrefixQuotsWithBackslash(UnrealFunc.GetOuter().GetName());
-	std::string FixedFunctionName = PrefixQuotsWithBackslash(UnrealFunc.GetName());
+  std::string FixedOuterName =
+      PrefixQuotsWithBackslash(UnrealFunc.GetOuter().GetName());
+  std::string FixedFunctionName =
+      PrefixQuotsWithBackslash(UnrealFunc.GetName());
 
-	// Function implementation generation
-	std::string FunctionImplementation = std::format(R"(
+  // Function implementation generation
+  std::string FunctionImplementation = std::format(
+      R"(
 // {}
 // ({})
 {}
@@ -526,1122 +618,1392 @@ std::string CppGenerator::GenerateSingleFunction(const FunctionWrapper& Func, co
 	{}ProcessEvent(Func, {});{}{}{}{}
 }}
 
-)", UnrealFunc.GetFullName()
-, StringifyFunctionFlags(FuncInfo.FuncFlags)
-, bHasParams ? ParamDescriptionCommentString : ""
-, FuncInfo.RetType
-, StructName
-, FuncInfo.FuncNameWithParams
-, bIsConstFunc ? " const" : ""
-, Func.IsStatic() ? "StaticClass()" : Func.IsInInterface() ? "AsUObject()->Class" : "Class"
-, CppSettings::XORString ? std::format("{}(\"{}\")", CppSettings::XORString, FixedOuterName) : std::format("\"{}\"", FixedOuterName)
-, CppSettings::XORString ? std::format("{}(\"{}\")", CppSettings::XORString, FixedFunctionName) : std::format("\"{}\"", FixedFunctionName)
-, bHasParams ? ParamVarCreationString : ""
-, bHasParamsToInit ? ParamAssignments : ""
-, bIsNativeFunc ? StoreFunctionFlagsString : ""
-, Func.IsStatic() ? "GetDefaultObj()->" : Func.IsInInterface() ? "AsUObject()->" : "UObject::"
-, bHasParams ? "&Parms" : "nullptr"
-, bIsNativeFunc ? RestoreFunctionFlagsString : ""
-, bHasOutRefParamsToInit ? OutRefAssignments : ""
-, bHasOutPtrParamsToInit ? OutPtrAssignments : ""
-, !FuncInfo.bIsReturningVoid ? ReturnValueString : "");
+)",
+      UnrealFunc.GetFullName(), StringifyFunctionFlags(FuncInfo.FuncFlags),
+      bHasParams ? ParamDescriptionCommentString : "", FuncInfo.RetType,
+      StructName, FuncInfo.FuncNameWithParams, bIsConstFunc ? " const" : "",
+      Func.IsStatic()        ? "StaticClass()"
+      : Func.IsInInterface() ? "AsUObject()->Class"
+                             : "Class",
+      CppSettings::XORString
+          ? std::format("{}(\"{}\")", CppSettings::XORString, FixedOuterName)
+          : std::format("\"{}\"", FixedOuterName),
+      CppSettings::XORString
+          ? std::format("{}(\"{}\")", CppSettings::XORString, FixedFunctionName)
+          : std::format("\"{}\"", FixedFunctionName),
+      bHasParams ? ParamVarCreationString : "",
+      bHasParamsToInit ? ParamAssignments : "",
+      bIsNativeFunc ? StoreFunctionFlagsString : "",
+      Func.IsStatic()        ? "GetDefaultObj()->"
+      : Func.IsInInterface() ? "AsUObject()->"
+                             : "UObject::",
+      bHasParams ? "&Parms" : "nullptr",
+      bIsNativeFunc ? RestoreFunctionFlagsString : "",
+      bHasOutRefParamsToInit ? OutRefAssignments : "",
+      bHasOutPtrParamsToInit ? OutPtrAssignments : "",
+      !FuncInfo.bIsReturningVoid ? ReturnValueString : "");
 
-	FunctionFile << FunctionImplementation;
+  FunctionFile << FunctionImplementation;
 
-	return InHeaderFunctionText;
+  return InHeaderFunctionText;
 }
 
-std::string CppGenerator::GenerateFunctions(const StructWrapper& Struct, const MemberManager& Members, const std::string& StructName, StreamType& FunctionFile, StreamType& ParamFile, StreamType& AssertionFile)
-{
-	namespace CppSettings = Settings::CppGenerator;
+std::string CppGenerator::GenerateFunctions(const StructWrapper &Struct,
+                                            const MemberManager &Members,
+                                            const std::string &StructName,
+                                            StreamType &FunctionFile,
+                                            StreamType &ParamFile,
+                                            StreamType &AssertionFile) {
+  namespace CppSettings = Settings::CppGenerator;
 
-	static PredefinedFunction StaticClass;
-	static PredefinedFunction StaticName;
-	static PredefinedFunction GetDefaultObj;
+  static PredefinedFunction StaticClass;
+  static PredefinedFunction StaticName;
+  static PredefinedFunction GetDefaultObj;
 
-	static PredefinedFunction Interface_AsObject;
-	static PredefinedFunction Interface_AsObject_Const;
+  static PredefinedFunction Interface_AsObject;
+  static PredefinedFunction Interface_AsObject_Const;
 
-	if (StaticClass.NameWithParams.empty())
-		StaticClass = {
-		.CustomComment = "Used with 'IsA' to check if an object is of a certain type",
-		.ReturnType = "class UClass*",
-		.NameWithParams = "StaticClass()",
+  if (StaticClass.NameWithParams.empty())
+    StaticClass = {
+        .CustomComment =
+            "Used with 'IsA' to check if an object is of a certain type",
+        .ReturnType = "class UClass*",
+        .NameWithParams = "StaticClass()",
 
-		.bIsStatic = true,
-		.bIsConst = false,
-		.bIsBodyInline = true,
-	};
-	if (StaticName.NameWithParams.empty())
-		StaticName = {
-		.CustomComment = "Used with 'IsA' to check if an object is of a certain Blueprint class type",
-		.ReturnType = "const class FName&",
-		.NameWithParams = "StaticName()",
+        .bIsStatic = true,
+        .bIsConst = false,
+        .bIsBodyInline = true,
+    };
+  if (StaticName.NameWithParams.empty())
+    StaticName = {
+        .CustomComment = "Used with 'IsA' to check if an object is of a "
+                         "certain Blueprint class type",
+        .ReturnType = "const class FName&",
+        .NameWithParams = "StaticName()",
 
-		.bIsStatic = true,
-		.bIsConst = false,
-		.bIsBodyInline = true,
-	};
+        .bIsStatic = true,
+        .bIsConst = false,
+        .bIsBodyInline = true,
+    };
 
+  if (GetDefaultObj.NameWithParams.empty())
+    GetDefaultObj = {
+        .CustomComment =
+            "Only use the default object to call \"static\" functions",
+        .NameWithParams = "GetDefaultObj()",
 
-	if (GetDefaultObj.NameWithParams.empty())
-		GetDefaultObj = {
-		.CustomComment = "Only use the default object to call \"static\" functions",
-		.NameWithParams = "GetDefaultObj()",
+        .bIsStatic = true,
+        .bIsConst = false,
+        .bIsBodyInline = true,
+    };
+  if (Interface_AsObject.NameWithParams.empty()) {
+    Interface_AsObject = {
+        .CustomComment = "UObject inheritance was removed from interfaces to "
+                         "avoid virtual inheritance in the SDK.",
+        .ReturnType = "class UObject*",
+        .NameWithParams = "AsUObject()",
 
-		.bIsStatic = true,
-		.bIsConst = false,
-		.bIsBodyInline = true,
-	};
-	if (Interface_AsObject.NameWithParams.empty())
-	{
-		Interface_AsObject = {
-		.CustomComment = "UObject inheritance was removed from interfaces to avoid virtual inheritance in the SDK.",
-		.ReturnType = "class UObject*",
-		.NameWithParams = "AsUObject()",
+        .bIsStatic = false,
+        .bIsConst = false,
+        .bIsBodyInline = true,
+    };
 
-		.bIsStatic = false,
-		.bIsConst = false,
-		.bIsBodyInline = true,
-		};
+    Interface_AsObject.Body =
+        "{\n\treturn reinterpret_cast<UObject*>(this);\n}";
+  }
 
-		Interface_AsObject.Body = "{\n\treturn reinterpret_cast<UObject*>(this);\n}";
-	}
+  if (Interface_AsObject_Const.NameWithParams.empty()) {
+    Interface_AsObject_Const = {
+        .CustomComment = "UObject inheritance was removed from interfaces to "
+                         "avoid virtual inheritance in the SDK.",
+        .ReturnType = "const class UObject*",
+        .NameWithParams = "AsUObject()",
 
-	if (Interface_AsObject_Const.NameWithParams.empty())
-	{
-		Interface_AsObject_Const = {
-		.CustomComment = "UObject inheritance was removed from interfaces to avoid virtual inheritance in the SDK.",
-		.ReturnType = "const class UObject*",
-		.NameWithParams = "AsUObject()",
+        .bIsStatic = false,
+        .bIsConst = true,
+        .bIsBodyInline = true,
+    };
 
-		.bIsStatic = false,
-		.bIsConst = true,
-		.bIsBodyInline = true,
-		};
+    Interface_AsObject_Const.Body =
+        "{\n\treturn reinterpret_cast<const UObject*>(this);\n}";
+  }
 
-		Interface_AsObject_Const.Body = "{\n\treturn reinterpret_cast<const UObject*>(this);\n}";
-	}
+  std::string InHeaderFunctionText;
 
-	std::string InHeaderFunctionText;
+  bool bIsFirstIteration = true;
+  bool bDidSwitch = false;
+  bool bWasLastFuncStatic = false;
+  bool bWasLastFuncInline = false;
+  bool bWaslastFuncConst = false;
 
-	bool bIsFirstIteration = true;
-	bool bDidSwitch = false;
-	bool bWasLastFuncStatic = false;
-	bool bWasLastFuncInline = false;
-	bool bWaslastFuncConst = false;
+  const bool bIsInterface = Struct.IsInterface();
 
-	const bool bIsInterface = Struct.IsInterface();
+  for (const FunctionWrapper &Func : Members.IterateFunctions()) {
+    /* The function is no callable function, but instead just the signature of a
+     * TDelegate or TMulticastInlineDelegate */
+    if (Func.GetFunctionFlags() & EFunctionFlags::Delegate)
+      continue;
 
-	for (const FunctionWrapper& Func : Members.IterateFunctions())
-	{
-		/* The function is no callable function, but instead just the signature of a TDelegate or TMulticastInlineDelegate */
-		if (Func.GetFunctionFlags() & EFunctionFlags::Delegate)
-			continue;
+    // Handeling spacing between static and non-static, const and non-const, as
+    // well as inline and non-inline functions
+    if constexpr (!CppSettings::bUseSDKGenFormat) {
+      if (bWasLastFuncInline != Func.HasInlineBody() && !bIsFirstIteration) {
+        InHeaderFunctionText += "\npublic:\n";
+        bDidSwitch = true;
+      }
 
-		// Handeling spacing between static and non-static, const and non-const, as well as inline and non-inline functions
-		if (bWasLastFuncInline != Func.HasInlineBody() && !bIsFirstIteration)
-		{
-			InHeaderFunctionText += "\npublic:\n";
-			bDidSwitch = true;
-		}
+      if ((bWasLastFuncStatic != Func.IsStatic() ||
+           bWaslastFuncConst != Func.IsConst()) &&
+          !bIsFirstIteration && !bDidSwitch)
+        InHeaderFunctionText += '\n';
+    }
 
-		if ((bWasLastFuncStatic != Func.IsStatic() || bWaslastFuncConst != Func.IsConst()) && !bIsFirstIteration && !bDidSwitch)
-			InHeaderFunctionText += '\n';
+    bWasLastFuncStatic = Func.IsStatic();
+    bWasLastFuncInline = Func.HasInlineBody();
+    bWaslastFuncConst = Func.IsConst();
+    bIsFirstIteration = false;
+    bDidSwitch = false;
 
-		bWasLastFuncStatic = Func.IsStatic();
-		bWasLastFuncInline = Func.HasInlineBody();
-		bWaslastFuncConst = Func.IsConst();
-		bIsFirstIteration = false;
-		bDidSwitch = false;
+    InHeaderFunctionText += GenerateSingleFunction(
+        Func, StructName, FunctionFile, ParamFile, AssertionFile);
+  }
 
-		InHeaderFunctionText += GenerateSingleFunction(Func, StructName, FunctionFile, ParamFile, AssertionFile);
-	}
+  /* Skip predefined classes, all structs and classes which don't inherit from
+   * UObject (very rare). */
+  if (!Struct.IsUnrealStruct() || !Struct.IsClass() ||
+      !Struct.GetSuper().IsValid())
+    return InHeaderFunctionText;
 
-	/* Skip predefined classes, all structs and classes which don't inherit from UObject (very rare). */
-	if (!Struct.IsUnrealStruct() || !Struct.IsClass() || !Struct.GetSuper().IsValid())
-		return InHeaderFunctionText;
+  /* SDKGen layout: StaticClass() first, two blank lines, then the plain
+   * function declarations (in reflection order). */
+  if constexpr (CppSettings::bUseSDKGenFormat) {
+    std::shared_ptr<StructWrapper> SelfPtr =
+        std::make_shared<StructWrapper>(Struct);
 
-	/* Special spacing for UClass specific functions 'StaticClass' and 'GetDefaultObj' */
-	if (bWasLastFuncInline != StaticClass.bIsBodyInline && !bIsFirstIteration)
-	{
-		InHeaderFunctionText += "\npublic:\n";
-		bDidSwitch = true;
-	}
+    const std::string FullClassName = Struct.GetFullName();
+    const std::string FullClassNameLit =
+        CppSettings::XORString
+            ? std::format("{}(\"{}\")", CppSettings::XORString, FullClassName)
+            : std::format("\"{}\"", FullClassName);
 
-	if ((bWasLastFuncStatic != StaticClass.bIsStatic || bWaslastFuncConst != StaticClass.bIsConst) && !bIsFirstIteration && !bDidSwitch)
-		InHeaderFunctionText += '\n';
+    StaticClass.ReturnType = "UClass*";
+    StaticClass.Body = std::format(
+        "{{\n        static UClass *pStaticClass = 0;\n        if "
+        "(!pStaticClass)\n            pStaticClass = "
+        "UObject::FindClass({});\n\t\treturn pStaticClass;\n\t}}",
+        FullClassNameLit);
 
-	std::shared_ptr<StructWrapper> CurrentStructPtr = std::make_shared<StructWrapper>(Struct);
+    std::string StaticText = GenerateSingleFunction(
+        FunctionWrapper(SelfPtr, &StaticClass), StructName, FunctionFile,
+        ParamFile, AssertionFile);
 
-	if constexpr (CppSettings::bUseSDKGenFormat)
-	{
-		std::string FullClassName = Struct.GetFullName();
-		std::string FullClassNameLit = CppSettings::XORString
-			? std::format("{}(\"{}\")", CppSettings::XORString, FullClassName)
-			: std::format("\"{}\"", FullClassName);
+    if (bIsInterface) {
+      StaticText += '\n';
+      StaticText += GenerateSingleFunction(
+          FunctionWrapper(SelfPtr, &Interface_AsObject), StructName,
+          FunctionFile, ParamFile, AssertionFile);
+      StaticText += GenerateSingleFunction(
+          FunctionWrapper(SelfPtr, &Interface_AsObject_Const), StructName,
+          FunctionFile, ParamFile, AssertionFile);
+    }
 
-		StaticClass.Body = std::format(
-R"({{
+    return StaticText + "\n" +
+           (InHeaderFunctionText.empty() ? std::string()
+                                         : ("\n" + InHeaderFunctionText));
+  }
+
+  /* Special spacing for UClass specific functions 'StaticClass' and
+   * 'GetDefaultObj' */
+  if (bWasLastFuncInline != StaticClass.bIsBodyInline && !bIsFirstIteration) {
+    InHeaderFunctionText += "\npublic:\n";
+    bDidSwitch = true;
+  }
+
+  if ((bWasLastFuncStatic != StaticClass.bIsStatic ||
+       bWaslastFuncConst != StaticClass.bIsConst) &&
+      !bIsFirstIteration && !bDidSwitch)
+    InHeaderFunctionText += '\n';
+
+  std::shared_ptr<StructWrapper> CurrentStructPtr =
+      std::make_shared<StructWrapper>(Struct);
+
+  if constexpr (CppSettings::bUseSDKGenFormat) {
+    std::string FullClassName = Struct.GetFullName();
+    std::string FullClassNameLit =
+        CppSettings::XORString
+            ? std::format("{}(\"{}\")", CppSettings::XORString, FullClassName)
+            : std::format("\"{}\"", FullClassName);
+
+    StaticClass.Body = std::format(
+        R"({{
 	static UClass *pStaticClass = 0;
 	if (!pStaticClass)
 		pStaticClass = UObject::FindClass({});
 	return pStaticClass;
-}})", FullClassNameLit);
+}})",
+        FullClassNameLit);
 
-		InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &StaticClass), StructName, FunctionFile, ParamFile, AssertionFile);
+    InHeaderFunctionText += GenerateSingleFunction(
+        FunctionWrapper(CurrentStructPtr, &StaticClass), StructName,
+        FunctionFile, ParamFile, AssertionFile);
 
-		if (bIsInterface)
-		{
-			InHeaderFunctionText += '\n';
+    if (bIsInterface) {
+      InHeaderFunctionText += '\n';
 
-			InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &Interface_AsObject), StructName, FunctionFile, ParamFile, AssertionFile);
-			InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &Interface_AsObject_Const), StructName, FunctionFile, ParamFile, AssertionFile);
-		}
+      InHeaderFunctionText += GenerateSingleFunction(
+          FunctionWrapper(CurrentStructPtr, &Interface_AsObject), StructName,
+          FunctionFile, ParamFile, AssertionFile);
+      InHeaderFunctionText += GenerateSingleFunction(
+          FunctionWrapper(CurrentStructPtr, &Interface_AsObject_Const),
+          StructName, FunctionFile, ParamFile, AssertionFile);
+    }
 
-		return InHeaderFunctionText;
-	}
+    return InHeaderFunctionText;
+  }
 
-	static UEClass BPGeneratedClass = nullptr;
-	
-	if (BPGeneratedClass == nullptr)
-		BPGeneratedClass = ObjectArray::FindClassFast("BlueprintGeneratedClass");
+  static UEClass BPGeneratedClass = nullptr;
 
-	const bool bIsBPStaticClass = Struct.IsAClassWithType(BPGeneratedClass);
+  if (BPGeneratedClass == nullptr)
+    BPGeneratedClass = ObjectArray::FindClassFast("BlueprintGeneratedClass");
 
-	const bool bIsNameUnique = Struct.GetUniqueName().second;
+  const bool bIsBPStaticClass = Struct.IsAClassWithType(BPGeneratedClass);
 
-	std::string Name = bIsNameUnique ? Struct.GetRawName() : Struct.GetFullName();
-	std::string NameText = CppSettings::XORString ? std::format("{}(\"{}\")", CppSettings::XORString, Name) : std::format("\"{}\"", Name);
+  const bool bIsNameUnique = Struct.GetUniqueName().second;
 
-	if (bIsBPStaticClass)
-	{
-		StaticClass.Body = std::format(
-			R"({{
+  std::string Name = bIsNameUnique ? Struct.GetRawName() : Struct.GetFullName();
+  std::string NameText =
+      CppSettings::XORString
+          ? std::format("{}(\"{}\")", CppSettings::XORString, Name)
+          : std::format("\"{}\"", Name);
+
+  if (bIsBPStaticClass) {
+    StaticClass.Body = std::format(
+        R"({{
 	BP_STATIC_CLASS_IMPL{}({})
-}})", (bIsNameUnique ? "" : "_FULLNAME"), NameText);
-	}
-	else
-	{
-		StaticClass.Body = std::format(
-R"({{
+}})",
+        (bIsNameUnique ? "" : "_FULLNAME"), NameText);
+  } else {
+    StaticClass.Body = std::format(
+        R"({{
 	STATIC_CLASS_IMPL{}({})
-}})", (bIsNameUnique ? "" : "_FULLNAME"), NameText);
-	}
+}})",
+        (bIsNameUnique ? "" : "_FULLNAME"), NameText);
+  }
 
-	/* ClassName uses the short name. Literal prefix follows UEVERSION: 'L' for wchar_t (UE<4.21), 'u' for char16_t (UE>=4.21). */
-	NameText = CppSettings::XORString
-		? std::format("{}({}\"{}\")", CppSettings::XORString, SDKWideLiteralPrefix, Struct.GetRawName())
-		: std::format("{}\"{}\"", SDKWideLiteralPrefix, Struct.GetRawName());
+  /* ClassName uses the short name. Literal prefix follows UEVERSION: 'L' for
+   * wchar_t (UE<4.21), 'u' for char16_t (UE>=4.21). */
+  NameText =
+      CppSettings::XORString
+          ? std::format("{}({}\"{}\")", CppSettings::XORString,
+                        SDKWideLiteralPrefix, Struct.GetRawName())
+          : std::format("{}\"{}\"", SDKWideLiteralPrefix, Struct.GetRawName());
 
-	StaticName.Body = std::format(
-R"({{
+  StaticName.Body = std::format(
+      R"({{
 	STATIC_NAME_IMPL({})
-}})", NameText);
+}})",
+      NameText);
 
-	/* Set class-specific parts of 'GetDefaultObj' */
-	GetDefaultObj.ReturnType = std::format("class {}*", StructName);
-	GetDefaultObj.Body = std::format(
-R"({{
+  /* Set class-specific parts of 'GetDefaultObj' */
+  GetDefaultObj.ReturnType = std::format("class {}*", StructName);
+  GetDefaultObj.Body = std::format(
+      R"({{
 	return GetDefaultObjImpl<{}>();
-}})",StructName);
+}})",
+      StructName);
 
-	InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &StaticClass), StructName, FunctionFile, ParamFile, AssertionFile);
-	InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &StaticName), StructName, FunctionFile, ParamFile, AssertionFile);
-	InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &GetDefaultObj), StructName, FunctionFile, ParamFile, AssertionFile);
+  InHeaderFunctionText += GenerateSingleFunction(
+      FunctionWrapper(CurrentStructPtr, &StaticClass), StructName, FunctionFile,
+      ParamFile, AssertionFile);
+  InHeaderFunctionText += GenerateSingleFunction(
+      FunctionWrapper(CurrentStructPtr, &StaticName), StructName, FunctionFile,
+      ParamFile, AssertionFile);
+  InHeaderFunctionText += GenerateSingleFunction(
+      FunctionWrapper(CurrentStructPtr, &GetDefaultObj), StructName,
+      FunctionFile, ParamFile, AssertionFile);
 
-	if (bIsInterface)
-	{
-		InHeaderFunctionText += '\n';
+  if (bIsInterface) {
+    InHeaderFunctionText += '\n';
 
-		InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &Interface_AsObject), StructName, FunctionFile, ParamFile, AssertionFile);
-		InHeaderFunctionText += GenerateSingleFunction(FunctionWrapper(CurrentStructPtr, &Interface_AsObject_Const), StructName, FunctionFile, ParamFile, AssertionFile);
-	}
+    InHeaderFunctionText += GenerateSingleFunction(
+        FunctionWrapper(CurrentStructPtr, &Interface_AsObject), StructName,
+        FunctionFile, ParamFile, AssertionFile);
+    InHeaderFunctionText += GenerateSingleFunction(
+        FunctionWrapper(CurrentStructPtr, &Interface_AsObject_Const),
+        StructName, FunctionFile, ParamFile, AssertionFile);
+  }
 
-	return InHeaderFunctionText;
+  return InHeaderFunctionText;
 }
 
-void CppGenerator::GenerateStruct(const StructWrapper& Struct, StreamType& StructFile, StreamType& FunctionFile, StreamType& ParamFile, StreamType& AssertionFile, int32 PackageIndex, const std::string& StructNameOverride)
-{
-	if (!Struct.IsValid())
-		return;
+void CppGenerator::GenerateStruct(const StructWrapper &Struct,
+                                  StreamType &StructFile,
+                                  StreamType &FunctionFile,
+                                  StreamType &ParamFile,
+                                  StreamType &AssertionFile, int32 PackageIndex,
+                                  const std::string &StructNameOverride) {
+  if (!Struct.IsValid())
+    return;
 
-	const std::string UniqueName = StructNameOverride.empty() ? GetStructPrefixedName(Struct) : StructNameOverride;
-	std::string UniqueSuperName;
+  const std::string UniqueName = StructNameOverride.empty()
+                                     ? GetStructPrefixedName(Struct)
+                                     : StructNameOverride;
+  std::string UniqueSuperName;
 
-	const int32 StructSize = Struct.GetSize();
-	int32 SuperSize = 0x0;
-	int32 UnalignedSuperSize = 0x0;
-	int32 SuperAlignment = 0x0;
-	int32 SuperLastMemberEnd = 0x0;
-	bool bIsReusingTrailingPaddingFromSuper = false;
+  const int32 StructSize = Struct.GetSize();
+  int32 SuperSize = 0x0;
+  int32 UnalignedSuperSize = 0x0;
+  int32 SuperAlignment = 0x0;
+  int32 SuperLastMemberEnd = 0x0;
+  bool bIsReusingTrailingPaddingFromSuper = false;
 
-	StructWrapper Super = Struct.GetSuper();
+  StructWrapper Super = Struct.GetSuper();
 
-	const bool bHasValidSuper = Super.IsValid() && !Struct.IsFunction() && !Struct.IsInterface();
+  const bool bHasValidSuper =
+      Super.IsValid() && !Struct.IsFunction() && !Struct.IsInterface();
 
-	/* Ignore UFunctions with a valid Super field, parameter structs are not supposed inherit from eachother. */
-	if (bHasValidSuper)
-	{
-		UniqueSuperName = GetStructPrefixedName(Super);
-		SuperSize = Super.GetSize();
-		UnalignedSuperSize = Super.GetUnalignedSize();
-		SuperAlignment = Super.GetAlignment();
-		SuperLastMemberEnd = Super.GetLastMemberEnd();
+  /* Ignore UFunctions with a valid Super field, parameter structs are not
+   * supposed inherit from eachother. */
+  if (bHasValidSuper) {
+    UniqueSuperName = GetStructPrefixedName(Super);
+    SuperSize = Super.GetSize();
+    UnalignedSuperSize = Super.GetUnalignedSize();
+    SuperAlignment = Super.GetAlignment();
+    SuperLastMemberEnd = Super.GetLastMemberEnd();
 
-		bIsReusingTrailingPaddingFromSuper = Super.HasReusedTrailingPadding();
+    bIsReusingTrailingPaddingFromSuper = Super.HasReusedTrailingPadding();
 
-		if (Super.IsCyclicWithPackage(PackageIndex)) [[unlikely]]
-			UniqueSuperName = GetCycleFixupType(Super, true);
-	}
+    if (Super.IsCyclicWithPackage(PackageIndex)) [[unlikely]]
+      UniqueSuperName = GetCycleFixupType(Super, true);
+  }
 
-	const int32 StructSizeWithoutSuper = StructSize - SuperSize;
+  const int32 StructSizeWithoutSuper = StructSize - SuperSize;
 
-	const bool bIsClass = Struct.IsClass();
-	const bool bIsUnion = Struct.IsUnion();
+  const bool bIsClass = Struct.IsClass();
+  const bool bIsUnion = Struct.IsUnion();
 
-	const bool bHasReusedTrailingPadding = Struct.HasReusedTrailingPadding();
+  const bool bHasReusedTrailingPadding = Struct.HasReusedTrailingPadding();
 
-	const bool bIsTemplatedType = Struct.HasCustomTemplateText();
+  const bool bIsTemplatedType = Struct.HasCustomTemplateText();
 
-	std::string AlignmentString = "";
+  std::string AlignmentString = "";
 
-	if (Struct.ShouldUseExplicitAlignment())
-		AlignmentString = std::format("alignas(0x{:02X}) ", Struct.GetAlignment());
-	else if (bHasReusedTrailingPadding)
-		AlignmentString = std::format("SDK_ALIGN(0x{:02X}) ", Struct.GetAlignment());
+  if (Struct.ShouldUseExplicitAlignment())
+    AlignmentString = std::format("alignas(0x{:02X}) ", Struct.GetAlignment());
+  else if (bHasReusedTrailingPadding)
+    AlignmentString =
+        std::format("SDK_ALIGN(0x{:02X}) ", Struct.GetAlignment());
 
-	StructFile << std::format(R"(
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    /* SDKGen layout: no size line for parameter structs, "0xSIZE" alone when
+     * there is no super, otherwise "0xOWN (0xTOTAL - 0xSUPER)". */
+    if (Struct.IsFunction()) {
+      StructFile << std::format("\n// {}\nstruct {}\n{{\n",
+                                Struct.GetFullName(), UniqueName);
+    } else {
+      const std::string SizeLine =
+          bHasValidSuper
+              ? std::format("0x{:04X} (0x{:04X} - 0x{:04X})",
+                            StructSizeWithoutSuper, StructSize, SuperSize)
+              : std::format("0x{:04X}", StructSize);
+      StructFile << std::format("\n// {}\n// {}\n{} {}{}\n{{\n",
+                                Struct.GetFullName(), SizeLine,
+                                bIsClass ? "class" : (bIsUnion ? "union" : "struct"),
+                                UniqueName,
+                                bHasValidSuper ? (" : public " + UniqueSuperName)
+                                               : std::string());
+    }
+  } else
+  StructFile << std::format(
+      R"(
 // {}
 // 0x{:04X} (0x{:04X} - 0x{:04X})
 {}{}{} {}{}{}{}
 {{
-)", Struct.GetFullName()
-  , StructSizeWithoutSuper
-  , StructSize
-  , SuperSize
-  , bHasReusedTrailingPadding ? "#pragma pack(push, 0x1)\n" : ""
-  , bIsTemplatedType ? (Struct.GetCustomTemplateText() + "\n") : ""
-  , bIsClass ? "class" : (bIsUnion ? "union" : "struct")
-  , AlignmentString
-  , UniqueName
-  , Settings::CppGenerator::bAddFinalSpecifier && Struct.IsFinal() ? " final" : ""
-  , bHasValidSuper ? (" : public " + UniqueSuperName) : "");
+)",
+      Struct.GetFullName(), StructSizeWithoutSuper, StructSize, SuperSize,
+      bHasReusedTrailingPadding ? "#pragma pack(push, 0x1)\n" : "",
+      bIsTemplatedType ? (Struct.GetCustomTemplateText() + "\n") : "",
+      bIsClass ? "class" : (bIsUnion ? "union" : "struct"), AlignmentString,
+      UniqueName,
+      Settings::CppGenerator::bAddFinalSpecifier && Struct.IsFinal() ? " final"
+                                                                     : "",
+      bHasValidSuper ? (" : public " + UniqueSuperName) : "");
 
-	MemberManager Members = Struct.GetMembers();
+  MemberManager Members = Struct.GetMembers();
 
-	const bool bHasStaticClass = (bIsClass && Struct.IsUnrealStruct());
+  const bool bHasStaticClass = (bIsClass && Struct.IsUnrealStruct());
 
-	const bool bHasMembers = Members.HasMembers() || (StructSizeWithoutSuper >= Struct.GetAlignment());
-	const bool bHasFunctions = (Members.HasFunctions() && !Struct.IsFunction()) || bHasStaticClass;
+  const bool bHasMembers =
+      Members.HasMembers() || (StructSizeWithoutSuper >= Struct.GetAlignment());
+  const bool bHasFunctions =
+      (Members.HasFunctions() && !Struct.IsFunction()) || bHasStaticClass;
 
-	if (bHasMembers || bHasFunctions)
-		StructFile << "public:\n";
+  if (bHasMembers || bHasFunctions) {
+    if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+      if (bIsClass)
+        StructFile << "public:\n";
+    } else {
+      StructFile << "public:\n";
+    }
+  }
 
-	if (bHasMembers)
-	{
-		StructFile << GenerateMembers(Struct, Members, bIsReusingTrailingPaddingFromSuper ? UnalignedSuperSize : SuperSize, SuperLastMemberEnd, SuperAlignment, PackageIndex);
+  if (bHasMembers) {
+    StructFile << GenerateMembers(
+        Struct, Members,
+        bIsReusingTrailingPaddingFromSuper ? UnalignedSuperSize : SuperSize,
+        SuperLastMemberEnd, SuperAlignment, PackageIndex);
 
-		if (bHasFunctions)
-			StructFile << "\npublic:\n";
-	}
+    if (bHasFunctions)
+      StructFile << (Settings::CppGenerator::bUseSDKGenFormat ? "\n"
+                                                              : "\npublic:\n");
+  } else if (Settings::CppGenerator::bUseSDKGenFormat && bHasFunctions) {
+    StructFile << "\n";
+  }
 
-	if (bHasFunctions)
-	{
-		StreamType& FuncParamsAssertionFile = Settings::Debug::bGenerateAssertionFile ? AssertionFile : ParamFile;
+  if (bHasFunctions) {
+    StreamType &FuncParamsAssertionFile =
+        Settings::Debug::bGenerateAssertionFile ? AssertionFile : ParamFile;
 
-		StructFile << GenerateFunctions(Struct, Members, UniqueName, FunctionFile, ParamFile, FuncParamsAssertionFile);
-	}
+    StructFile << GenerateFunctions(Struct, Members, UniqueName, FunctionFile,
+                                    ParamFile, FuncParamsAssertionFile);
+  }
 
-	StructFile << "};\n";
+  StructFile << "};\n";
 
-	if (bHasReusedTrailingPadding)
-		StructFile << "#pragma pack(pop)\n";
+  /* SDKGen layout: classes are separated by two blank lines. */
+  if (Settings::CppGenerator::bUseSDKGenFormat && bIsClass)
+    StructFile << "\n";
 
-	if constexpr (Settings::Debug::bGenerateAssertionFile)
-	{
-		if (bIsTemplatedType)
-			return;
+  if (bHasReusedTrailingPadding)
+    StructFile << "#pragma pack(pop)\n";
 
-		const std::string AssertionMacroName = GetAssertionMacroString(UniqueName);
+  if constexpr (Settings::Debug::bGenerateAssertionFile) {
+    if (bIsTemplatedType)
+      return;
 
-		// Place the macro below the struct so members etc. are verified
-		StructFile << AssertionMacroName << ";\n";
+    const std::string AssertionMacroName = GetAssertionMacroString(UniqueName);
 
-		// Start definition of one macro for struct-size/-alignment and member-offset assertions
-		AssertionFile << "#define " << AssertionMacroName << " \\\n";
-	}
+    // Place the macro below the struct so members etc. are verified
+    StructFile << AssertionMacroName << ";\n";
 
-	constexpr const char* AssertionNewLineStr = Settings::Debug::bGenerateAssertionFile ? " \\\n" : "\n";
+    // Start definition of one macro for struct-size/-alignment and
+    // member-offset assertions
+    AssertionFile << "#define " << AssertionMacroName << " \\\n";
+  }
 
-	if constexpr (Settings::Debug::bGenerateInlineAssertionsForStructSize || Settings::Debug::bGenerateAssertionFile)
-	{
-		if (bIsTemplatedType)
-			return;
+  constexpr const char *AssertionNewLineStr =
+      Settings::Debug::bGenerateAssertionFile ? " \\\n" : "\n";
 
-		const int32 StructSize = Struct.GetSize();
+  if constexpr (Settings::Debug::bGenerateInlineAssertionsForStructSize ||
+                Settings::Debug::bGenerateAssertionFile) {
+    if (bIsTemplatedType)
+      return;
 
-		// Alignment assertions
-		AssertionFile << std::format("static_assert(alignof({0}) == 0x{1:06X}, \"Wrong alignment on {0}\");{2}", UniqueName, Struct.GetAlignment(), AssertionNewLineStr);
+    const int32 StructSize = Struct.GetSize();
 
-		// Size assertions
-		AssertionFile << std::format("static_assert(sizeof({}) == 0x{:06X}, \"Wrong size on {}\");{}", UniqueName, (StructSize > 0x0 ? StructSize : 0x1), UniqueName, AssertionNewLineStr);
-	}
+    // Alignment assertions
+    AssertionFile << std::format("static_assert(alignof({0}) == 0x{1:06X}, "
+                                 "\"Wrong alignment on {0}\");{2}",
+                                 UniqueName, Struct.GetAlignment(),
+                                 AssertionNewLineStr);
 
+    // Size assertions
+    AssertionFile << std::format(
+        "static_assert(sizeof({}) == 0x{:06X}, \"Wrong size on {}\");{}",
+        UniqueName, (StructSize > 0x0 ? StructSize : 0x1), UniqueName,
+        AssertionNewLineStr);
+  }
 
-	if constexpr (Settings::Debug::bGenerateInlineAssertionsForStructMembers || Settings::Debug::bGenerateAssertionFile)
-	{
-		for (const PropertyWrapper& Member : Members.IterateMembers())
-		{
-			if (Member.IsBitField() || Member.IsZeroSizedMember() || Member.IsStatic())
-				continue;
+  if constexpr (Settings::Debug::bGenerateInlineAssertionsForStructMembers ||
+                Settings::Debug::bGenerateAssertionFile) {
+    for (const PropertyWrapper &Member : Members.IterateMembers()) {
+      if (Member.IsBitField() || Member.IsZeroSizedMember() ||
+          Member.IsStatic())
+        continue;
 
-			AssertionFile << std::format("static_assert(offsetof({0}, {1}) == 0x{2:06X}, \"Member '{0}::{1}' has a wrong offset!\");{3}", UniqueName, Member.GetName(), Member.GetOffset(), AssertionNewLineStr);
-		}
-	}
+      AssertionFile << std::format(
+          "static_assert(offsetof({0}, {1}) == 0x{2:06X}, \"Member '{0}::{1}' "
+          "has a wrong offset!\");{3}",
+          UniqueName, Member.GetName(), Member.GetOffset(),
+          AssertionNewLineStr);
+    }
+  }
 
-	if constexpr (Settings::Debug::bGenerateAssertionFile)
-	{
-		AssertionFile << '\n';
-	}
+  if constexpr (Settings::Debug::bGenerateAssertionFile) {
+    AssertionFile << '\n';
+  }
 }
 
-void CppGenerator::GenerateEnum(const EnumWrapper& Enum, StreamType& StructFile)
-{
-	if (!Enum.IsValid())
-		return;
+void CppGenerator::GenerateEnum(const EnumWrapper &Enum,
+                                StreamType &StructFile) {
+  if (!Enum.IsValid())
+    return;
 
-	CollisionInfoIterator EnumValueIterator = Enum.GetMembers();
+  /* SDKGen layout: raw UE value names ("EFoo::Bar" -> "EFoo__Bar"), padded to
+   * 30 columns, decimal values, uintN_t underlying type, two trailing blank
+   * lines. */
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    static constexpr std::array<const char *, 8> SDKGenEnumTypes = {
+        "uint8_t", "uint16_t", "uint32_t", "uint32_t",
+        "uint64_t", "uint64_t", "uint64_t", "uint64_t"};
 
-	int32 NumValues = 0x0;
-	std::string MemberString;
+    const int32 UnderSize = Enum.GetUnderlyingTypeSize();
+    const char *SDKGenUnderlying =
+        (UnderSize >= 1 && UnderSize <= 8)
+            ? SDKGenEnumTypes[static_cast<size_t>(UnderSize) - 1]
+            : "uint8_t";
 
-	const std::string UnderlyingType = GetEnumUnderlayingType(Enum);
-	for (const EnumCollisionInfo& Info : EnumValueIterator)
-	{
-		NumValues++;
-		/* Cast to the enum's underlying type so sentinel values like uint64-max (-1) don't
-		 * trigger "value cannot be narrowed to uintN" when emitted as a raw decimal literal. */
-		MemberString += std::format("\t{:{}} = static_cast<{}>({}),\n", Info.GetUniqueName(), 40, UnderlyingType, Info.GetValue());
-	}
+    const auto Pairs = Enum.GetUnrealEnum().GetNameValuePairs();
 
-	if (!MemberString.empty()) [[likely]]
-		MemberString.pop_back();
+    std::string SDKGenMembers;
+    for (size_t i = 0; i < Pairs.size(); ++i) {
+      std::string ValueName = Pairs[i].first.ToString();
 
-	StructFile << std::format(R"(
+      for (size_t Pos = ValueName.find("::"); Pos != std::string::npos;
+           Pos = ValueName.find("::", Pos + 2))
+        ValueName.replace(Pos, 2, "__");
+
+      SDKGenMembers += std::format("\t{:<30} = {}{}\n", ValueName,
+                                   Pairs[i].second,
+                                   (i + 1 < Pairs.size()) ? "," : "");
+    }
+
+    StructFile << std::format("\n// {}\nenum class {} : {}\n{{\n{}}};\n\n",
+                              Enum.GetFullName(), GetEnumPrefixedName(Enum),
+                              SDKGenUnderlying, SDKGenMembers);
+    return;
+  }
+
+  CollisionInfoIterator EnumValueIterator = Enum.GetMembers();
+
+  int32 NumValues = 0x0;
+  std::string MemberString;
+
+  const std::string UnderlyingType = GetEnumUnderlayingType(Enum);
+  for (const EnumCollisionInfo &Info : EnumValueIterator) {
+    NumValues++;
+    /* Cast to the enum's underlying type so sentinel values like uint64-max
+     * (-1) don't trigger "value cannot be narrowed to uintN" when emitted as a
+     * raw decimal literal. */
+    MemberString +=
+        std::format("\t{:{}} = static_cast<{}>({}),\n", Info.GetUniqueName(),
+                    40, UnderlyingType, Info.GetValue());
+  }
+
+  if (!MemberString.empty()) [[likely]]
+    MemberString.pop_back();
+
+  StructFile << std::format(R"(
 // {}
 // NumValues: 0x{:04X}
 enum class {} : {}
 {{
 {}
 }};
-)", Enum.GetFullName()
-  , NumValues
-  , GetEnumPrefixedName(Enum)
-  , UnderlyingType
-  , MemberString);
+)",
+                            Enum.GetFullName(), NumValues,
+                            GetEnumPrefixedName(Enum), UnderlyingType,
+                            MemberString);
 }
 
-std::string CppGenerator::GetStructPrefixedName(const StructWrapper& Struct)
-{
-	if (Struct.IsFunction())
-		return Struct.GetUnrealStruct().GetOuter().GetValidName() + "_" + Struct.GetName();
+std::string CppGenerator::GetStructPrefixedName(const StructWrapper &Struct) {
+  if (Struct.IsFunction())
+    return Struct.GetUnrealStruct().GetOuter().GetValidName() + "_" +
+           Struct.GetName();
 
-	auto [ValidName, bIsUnique] = Struct.GetUniqueName();
+  auto [ValidName, bIsUnique] = Struct.GetUniqueName();
 
-	if (bIsUnique) [[likely]]
-		return ValidName;
+  if (bIsUnique) [[likely]]
+    return ValidName;
 
-	/* Package::FStructName */
-	return PackageManager::GetName(Struct.GetUnrealStruct().GetPackageIndex()) + "::" + ValidName;
+  /* Package::FStructName */
+  return PackageManager::GetName(Struct.GetUnrealStruct().GetPackageIndex()) +
+         "::" + ValidName;
 }
 
-std::string CppGenerator::GetEnumPrefixedName(const EnumWrapper& Enum)
-{
-	auto [ValidName, bIsUnique] = Enum.GetUniqueName();
+std::string CppGenerator::GetEnumPrefixedName(const EnumWrapper &Enum) {
+  auto [ValidName, bIsUnique] = Enum.GetUniqueName();
 
-	if (bIsUnique) [[likely]]
-		return ValidName;
+  if (bIsUnique) [[likely]]
+    return ValidName;
 
-	/* Collision fallback: `Package_RawValidName`.
-	 *   - '_' (not '::') because enums sit at file scope; `enum class Pkg::Name` is ill-formed.
-	 *   - RAW name (Enum.GetValidName(), no 'E'-prefix munging) because two enums in the
-	 *     same package can collide AFTER 'E' prefixing — e.g. UE has both `EWeaponType`
-	 *     and `WeaponType` in SGFramework; both prefixed → `EWeaponType` → ambiguous.
-	 *     The raw names differ, so the disambiguator does too. */
-	return PackageManager::GetName(Enum.GetUnrealEnum().GetPackageIndex())
-		+ "_" + Enum.GetUnrealEnum().GetValidName();
+  /* Collision fallback: `Package_RawValidName`.
+   *   - '_' (not '::') because enums sit at file scope; `enum class Pkg::Name`
+   * is ill-formed.
+   *   - RAW name (Enum.GetValidName(), no 'E'-prefix munging) because two enums
+   * in the same package can collide AFTER 'E' prefixing — e.g. UE has both
+   * `EWeaponType` and `WeaponType` in SGFramework; both prefixed →
+   * `EWeaponType` → ambiguous. The raw names differ, so the disambiguator does
+   * too. */
+  return PackageManager::GetName(Enum.GetUnrealEnum().GetPackageIndex()) + "_" +
+         Enum.GetUnrealEnum().GetValidName();
 }
 
-std::string CppGenerator::GetEnumUnderlayingType(const EnumWrapper& Enum)
-{
-	static constexpr std::array<const char*, 8> UnderlayingTypesBySize = {
-		"uint8",
-		"uint16",
-		"InvalidEnumSize",
-		"uint32",
-		"InvalidEnumSize",
-		"InvalidEnumSize",
-		"InvalidEnumSize",
-		"uint64"
-	};
+std::string CppGenerator::GetEnumUnderlayingType(const EnumWrapper &Enum) {
+  static constexpr std::array<const char *, 8> UnderlayingTypesBySize = {
+      "uint8",           "uint16",          "InvalidEnumSize", "uint32",
+      "InvalidEnumSize", "InvalidEnumSize", "InvalidEnumSize", "uint64"};
 
-	return Enum.GetUnderlyingTypeSize() <= 0x8 ? UnderlayingTypesBySize[static_cast<size_t>(Enum.GetUnderlyingTypeSize()) - 1] : "uint8";
+  return Enum.GetUnderlyingTypeSize() <= 0x8
+             ? UnderlayingTypesBySize
+                   [static_cast<size_t>(Enum.GetUnderlyingTypeSize()) - 1]
+             : "uint8";
 }
 
-std::string CppGenerator::GetAssertionMacroString(const std::string& PrefixedStructUniqueName)
-{
-	std::string MacroStructName = PrefixedStructUniqueName;
-	std::replace(MacroStructName.begin(), MacroStructName.end(), ':', '_');
+std::string CppGenerator::GetAssertionMacroString(
+    const std::string &PrefixedStructUniqueName) {
+  std::string MacroStructName = PrefixedStructUniqueName;
+  std::replace(MacroStructName.begin(), MacroStructName.end(), ':', '_');
 
-	return Settings::Debug::AssertionMacroPrefix + MacroStructName;
+  return Settings::Debug::AssertionMacroPrefix + MacroStructName;
 }
 
-std::string CppGenerator::GetCycleFixupType(const StructWrapper& Struct, bool bIsForInheritance)
-{
-	static int32 UObjectSize = 0x0;
-	static int32 AActorSize = 0x0;
+std::string CppGenerator::GetCycleFixupType(const StructWrapper &Struct,
+                                            bool bIsForInheritance) {
+  static int32 UObjectSize = 0x0;
+  static int32 AActorSize = 0x0;
 
-	if (UObjectSize == 0x0 || AActorSize == 0x0)
-	{
-		UObjectSize = StructWrapper(ObjectArray::FindClassFast("Object")).GetSize();
-		AActorSize = StructWrapper(ObjectArray::FindClassFast("Actor")).GetSize();
-	}
+  if (UObjectSize == 0x0 || AActorSize == 0x0) {
+    UObjectSize = StructWrapper(ObjectArray::FindClassFast("Object")).GetSize();
+    AActorSize = StructWrapper(ObjectArray::FindClassFast("Actor")).GetSize();
+  }
 
-	/* Predefined structs can not be cyclic, unless you did something horribly wrong when defining the predefined struct! */
-	if (!Struct.IsUnrealStruct())
-		return "Invalid+Fixup+Type";
+  /* Predefined structs can not be cyclic, unless you did something horribly
+   * wrong when defining the predefined struct! */
+  if (!Struct.IsUnrealStruct())
+    return "Invalid+Fixup+Type";
 
-	/* ToDo: find out if we need to differ between using Unaligned-/Aligned-Size on Inheritance/Members */
-	const int32 OwnSize = Struct.GetUnalignedSize();
-	const int32 Align = Struct.GetAlignment();
+  /* ToDo: find out if we need to differ between using Unaligned-/Aligned-Size
+   * on Inheritance/Members */
+  const int32 OwnSize = Struct.GetUnalignedSize();
+  const int32 Align = Struct.GetAlignment();
 
-	std::string Name = GetStructPrefixedName(Struct);
+  std::string Name = GetStructPrefixedName(Struct);
 
-	/* For structs the fixup is always the same, so we handle them before classes */
-	if (!Struct.IsClass())
-		return std::format("TStructCycleFixup<struct {}, 0x{:04X}, 0x{:02X}>", Name, OwnSize, Align);
+  /* For structs the fixup is always the same, so we handle them before classes
+   */
+  if (!Struct.IsClass())
+    return std::format("TStructCycleFixup<struct {}, 0x{:04X}, 0x{:02X}>", Name,
+                       OwnSize, Align);
 
-	const bool bIsActor = Struct.GetUnrealStruct().IsA(EClassCastFlags::Actor);
+  const bool bIsActor = Struct.GetUnrealStruct().IsA(EClassCastFlags::Actor);
 
-	if (bIsActor)
-		return std::format("TActorBasedCycleFixup<class {}, 0x{:04X}, 0x{:02X}>", Name, (OwnSize - AActorSize), Align);
+  if (bIsActor)
+    return std::format("TActorBasedCycleFixup<class {}, 0x{:04X}, 0x{:02X}>",
+                       Name, (OwnSize - AActorSize), Align);
 
-	return std::format("TObjectBasedCycleFixup<class {}, 0x{:04X}, 0x{:02X}>", Name, (OwnSize - UObjectSize), Align);
+  return std::format("TObjectBasedCycleFixup<class {}, 0x{:04X}, 0x{:02X}>",
+                     Name, (OwnSize - UObjectSize), Align);
 }
 
-std::string CppGenerator::GetMemberTypeString(const PropertyWrapper& MemberWrapper, int32 PackageIndex, bool bAllowForConstPtrMembers)
-{
-	if (!MemberWrapper.IsUnrealProperty())
-	{
-		if (MemberWrapper.IsStatic() && !MemberWrapper.IsZeroSizedMember())
-			return "static " + MemberWrapper.GetType();
+std::string
+CppGenerator::GetMemberTypeString(const PropertyWrapper &MemberWrapper,
+                                  int32 PackageIndex,
+                                  bool bAllowForConstPtrMembers) {
+  if (!MemberWrapper.IsUnrealProperty()) {
+    if (MemberWrapper.IsStatic() && !MemberWrapper.IsZeroSizedMember())
+      return "static " + MemberWrapper.GetType();
 
-		return MemberWrapper.GetType();
-	}
+    return MemberWrapper.GetType();
+  }
 
-	return GetMemberTypeString(MemberWrapper.GetUnrealProperty(), PackageIndex, bAllowForConstPtrMembers);
+  return GetMemberTypeString(MemberWrapper.GetUnrealProperty(), PackageIndex,
+                             bAllowForConstPtrMembers);
 }
 
-std::string CppGenerator::GetMemberTypeString(UEProperty Member, int32 PackageIndex, bool bAllowForConstPtrMembers)
-{
-	static auto IsMemberPtr = [](UEProperty Mem) -> bool
-	{
-		if (Mem.IsA(EClassCastFlags::ClassProperty))
-			return !Mem.HasPropertyFlags(EPropertyFlags::UObjectWrapper);
+std::string CppGenerator::GetMemberTypeString(UEProperty Member,
+                                              int32 PackageIndex,
+                                              bool bAllowForConstPtrMembers) {
+  static auto IsMemberPtr = [](UEProperty Mem) -> bool {
+    if (Mem.IsA(EClassCastFlags::ClassProperty))
+      return !Mem.HasPropertyFlags(EPropertyFlags::UObjectWrapper);
 
-		return Mem.IsA(EClassCastFlags::ObjectProperty);
-	};
+    return Mem.IsA(EClassCastFlags::ObjectProperty);
+  };
 
-	if (bAllowForConstPtrMembers && Member.HasPropertyFlags(EPropertyFlags::ConstParm) && IsMemberPtr(Member))
-		return "const " + GetMemberTypeStringWithoutConst(Member, PackageIndex);
+  if (bAllowForConstPtrMembers &&
+      Member.HasPropertyFlags(EPropertyFlags::ConstParm) && IsMemberPtr(Member))
+    return "const " + GetMemberTypeStringWithoutConst(Member, PackageIndex);
 
-	return GetMemberTypeStringWithoutConst(Member, PackageIndex);
+  return GetMemberTypeStringWithoutConst(Member, PackageIndex);
 }
 
-std::string CppGenerator::GetMemberTypeStringWithoutConst(UEProperty Member, int32 PackageIndex, bool* bOutIsUnknownProperty)
-{
-	auto [Class, FieldClass] = Member.GetClass();
+std::string CppGenerator::GetMemberTypeStringWithoutConst(
+    UEProperty Member, int32 PackageIndex, bool *bOutIsUnknownProperty) {
+  auto [Class, FieldClass] = Member.GetClass();
 
-	EClassCastFlags Flags = Class ? Class.GetCastFlags() : FieldClass.GetCastFlags();
+  EClassCastFlags Flags =
+      Class ? Class.GetCastFlags() : FieldClass.GetCastFlags();
 
-	if (Flags & EClassCastFlags::ByteProperty)
-	{
-		if (UEEnum Enum = Member.Cast<UEByteProperty>().GetEnum())
-			return GetEnumPrefixedName(Enum);
+  /* SDKGen / UE4SDK style spelling of the primitive & engine types. */
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    if (Flags & EClassCastFlags::ByteProperty) {
+      if (UEEnum Enum = Member.Cast<UEByteProperty>().GetEnum())
+        return std::format("TEnumAsByte<{}>", GetEnumPrefixedName(Enum));
+      return "unsigned char";
+    } else if (Flags & EClassCastFlags::UInt16Property) {
+      return "uint16_t";
+    } else if (Flags & EClassCastFlags::UInt32Property) {
+      return "uint32_t";
+    } else if (Flags & EClassCastFlags::UInt64Property) {
+      return "uint64_t";
+    } else if (Flags & EClassCastFlags::Int8Property) {
+      return "int8_t";
+    } else if (Flags & EClassCastFlags::Int16Property) {
+      return "int16_t";
+    } else if (Flags & EClassCastFlags::IntProperty) {
+      return "int";
+    } else if (Flags & EClassCastFlags::Int64Property) {
+      return "int64_t";
+    } else if (Flags & EClassCastFlags::ClassProperty) {
+      return "class UClass*";
+    } else if (Flags & EClassCastFlags::NameProperty) {
+      return "struct FName";
+    } else if (Flags & EClassCastFlags::StrProperty) {
+      return "struct FString";
+    } else if (Flags & EClassCastFlags::TextProperty) {
+      return "struct FText";
+    } else if (Flags & EClassCastFlags::BoolProperty) {
+      return Member.Cast<UEBoolProperty>().IsNativeBool() ? "bool"
+                                                          : "unsigned char";
+    } else if (Flags & EClassCastFlags::DelegateProperty) {
+      return "struct FScriptDelegate";
+    } else if (Flags & EClassCastFlags::MulticastInlineDelegateProperty) {
+      return "struct FScriptMulticastDelegate";
+    }
+  }
 
-		return "uint8";
-	}
-	else if (Flags & EClassCastFlags::UInt16Property)
-	{
-		return "uint16";
-	}
-	else if (Flags & EClassCastFlags::UInt32Property)
-	{
-		return "uint32";
-	}
-	else if (Flags & EClassCastFlags::UInt64Property)
-	{
-		return "uint64";
-	}
-	else if (Flags & EClassCastFlags::Int8Property)
-	{
-		return "int8";
-	}
-	else if (Flags & EClassCastFlags::Int16Property)
-	{
-		return "int16";
-	}
-	else if (Flags & EClassCastFlags::IntProperty)
-	{
-		return "int32";
-	}
-	else if (Flags & EClassCastFlags::Int64Property)
-	{
-		return "int64";
-	}
-	else if (Flags & EClassCastFlags::FloatProperty)
-	{
-		return "float";
-	}
-	else if (Flags & EClassCastFlags::DoubleProperty)
-	{
-		return "double";
-	}
-	else if (Flags & EClassCastFlags::ClassProperty)
-	{
-		if (Member.HasPropertyFlags(EPropertyFlags::UObjectWrapper))
-			return std::format("TSubclassOf<class {}>", GetStructPrefixedName(Member.Cast<UEClassProperty>().GetMetaClass()));
+  if (Flags & EClassCastFlags::ByteProperty) {
+    if (UEEnum Enum = Member.Cast<UEByteProperty>().GetEnum())
+      return GetEnumPrefixedName(Enum);
 
-		return "class UClass*";
-	}
-	else if (Flags & EClassCastFlags::NameProperty)
-	{
-		return "class FName";
-	}
-	else if (Flags & EClassCastFlags::StrProperty)
-	{
-		return "class FString";
-	}
-	else if (Flags & EClassCastFlags::TextProperty)
-	{
-		return "class FText";
-	}
-	else if (Flags & EClassCastFlags::BoolProperty)
-	{
-		return Member.Cast<UEBoolProperty>().IsNativeBool() ? "bool" : GetTypeFromSize(Member.GetSize());
-	}
-	else if (Flags & EClassCastFlags::StructProperty)
-	{
-		const StructWrapper& UnderlayingStruct = Member.Cast<UEStructProperty>().GetUnderlayingStruct();
+    return "uint8";
+  } else if (Flags & EClassCastFlags::UInt16Property) {
+    return "uint16";
+  } else if (Flags & EClassCastFlags::UInt32Property) {
+    return "uint32";
+  } else if (Flags & EClassCastFlags::UInt64Property) {
+    return "uint64";
+  } else if (Flags & EClassCastFlags::Int8Property) {
+    return "int8";
+  } else if (Flags & EClassCastFlags::Int16Property) {
+    return "int16";
+  } else if (Flags & EClassCastFlags::IntProperty) {
+    return "int32";
+  } else if (Flags & EClassCastFlags::Int64Property) {
+    return "int64";
+  } else if (Flags & EClassCastFlags::FloatProperty) {
+    return "float";
+  } else if (Flags & EClassCastFlags::DoubleProperty) {
+    return "double";
+  } else if (Flags & EClassCastFlags::ClassProperty) {
+    if (Member.HasPropertyFlags(EPropertyFlags::UObjectWrapper))
+      return std::format(
+          "TSubclassOf<class {}>",
+          GetStructPrefixedName(Member.Cast<UEClassProperty>().GetMetaClass()));
 
-		if (UnderlayingStruct.IsCyclicWithPackage(PackageIndex)) [[unlikely]]
-			return std::format("{}", GetCycleFixupType(UnderlayingStruct, false));
+    return "class UClass*";
+  } else if (Flags & EClassCastFlags::NameProperty) {
+    return "class FName";
+  } else if (Flags & EClassCastFlags::StrProperty) {
+    return "class FString";
+  } else if (Flags & EClassCastFlags::TextProperty) {
+    return "class FText";
+  } else if (Flags & EClassCastFlags::BoolProperty) {
+    return Member.Cast<UEBoolProperty>().IsNativeBool()
+               ? "bool"
+               : GetTypeFromSize(Member.GetSize());
+  } else if (Flags & EClassCastFlags::StructProperty) {
+    const StructWrapper &UnderlayingStruct =
+        Member.Cast<UEStructProperty>().GetUnderlayingStruct();
 
-		return std::format("struct {}", GetStructPrefixedName(UnderlayingStruct));
-	}
-	else if (Flags & EClassCastFlags::ArrayProperty)
-	{
-		return std::format("TArray<{}>", GetMemberTypeStringWithoutConst(Member.Cast<UEArrayProperty>().GetInnerProperty(), PackageIndex));
-	}
-	else if (Flags & EClassCastFlags::WeakObjectProperty)
-	{
-		if (UEClass PropertyClass = Member.Cast<UEWeakObjectProperty>().GetPropertyClass())
-			return std::format("TWeakObjectPtr<class {}>", GetStructPrefixedName(PropertyClass));
+    if (UnderlayingStruct.IsCyclicWithPackage(PackageIndex)) [[unlikely]]
+      return std::format("{}", GetCycleFixupType(UnderlayingStruct, false));
 
-		return "TWeakObjectPtr<class UObject>";
-	}
-	else if (Flags & EClassCastFlags::LazyObjectProperty)
-	{
-		if (UEClass PropertyClass = Member.Cast<UELazyObjectProperty>().GetPropertyClass())
-			return std::format("TLazyObjectPtr<class {}>", GetStructPrefixedName(PropertyClass));
+    return std::format("struct {}", GetStructPrefixedName(UnderlayingStruct));
+  } else if (Flags & EClassCastFlags::ArrayProperty) {
+    return std::format(
+        "TArray<{}>",
+        GetMemberTypeStringWithoutConst(
+            Member.Cast<UEArrayProperty>().GetInnerProperty(), PackageIndex));
+  } else if (Flags & EClassCastFlags::WeakObjectProperty) {
+    if (UEClass PropertyClass =
+            Member.Cast<UEWeakObjectProperty>().GetPropertyClass())
+      return std::format("TWeakObjectPtr<class {}>",
+                         GetStructPrefixedName(PropertyClass));
 
-		return "TLazyObjectPtr<class UObject>";
-	}
-	else if (Flags & EClassCastFlags::SoftClassProperty)
-	{
-		if (UEClass PropertyClass = Member.Cast<UESoftClassProperty>().GetPropertyClass())
-			return std::format("TSoftClassPtr<class {}>", GetStructPrefixedName(PropertyClass));
+    return "TWeakObjectPtr<class UObject>";
+  } else if (Flags & EClassCastFlags::LazyObjectProperty) {
+    if (UEClass PropertyClass =
+            Member.Cast<UELazyObjectProperty>().GetPropertyClass())
+      return std::format("TLazyObjectPtr<class {}>",
+                         GetStructPrefixedName(PropertyClass));
 
-		return "TSoftClassPtr<class UObject>";
-	}
-	else if (Flags & EClassCastFlags::SoftObjectProperty)
-	{
-		if (UEClass PropertyClass = Member.Cast<UESoftObjectProperty>().GetPropertyClass())
-			return std::format("TSoftObjectPtr<class {}>", GetStructPrefixedName(PropertyClass));
+    return "TLazyObjectPtr<class UObject>";
+  } else if (Flags & EClassCastFlags::SoftClassProperty) {
+    if (UEClass PropertyClass =
+            Member.Cast<UESoftClassProperty>().GetPropertyClass())
+      return std::format("TSoftClassPtr<class {}>",
+                         GetStructPrefixedName(PropertyClass));
 
-		return "TSoftObjectPtr<class UObject>";
-	}
-	else if (Flags & EClassCastFlags::ObjectProperty)
-	{
-		if (UEClass PropertyClass = Member.Cast<UEObjectProperty>().GetPropertyClass())
-			return std::format("class {}*", GetStructPrefixedName(PropertyClass));
+    return "TSoftClassPtr<class UObject>";
+  } else if (Flags & EClassCastFlags::SoftObjectProperty) {
+    if (UEClass PropertyClass =
+            Member.Cast<UESoftObjectProperty>().GetPropertyClass())
+      return std::format("TSoftObjectPtr<class {}>",
+                         GetStructPrefixedName(PropertyClass));
 
-		return "class UObject*";
-	}
-	else if (Settings::EngineCore::bEnableEncryptedObjectPropertySupport && Flags & EClassCastFlags::ObjectPropertyBase)
-	{
-		if (UEClass PropertyClass = Member.Cast<UEObjectProperty>().GetPropertyClass())
-			return std::format("TEncryptedObjPtr<class {}>", GetStructPrefixedName(PropertyClass));
+    return "TSoftObjectPtr<class UObject>";
+  } else if (Flags & EClassCastFlags::ObjectProperty) {
+    if (UEClass PropertyClass =
+            Member.Cast<UEObjectProperty>().GetPropertyClass())
+      return std::format("class {}*", GetStructPrefixedName(PropertyClass));
 
-		return "TEncryptedObjPtr<class UObject>";
-	}
-	else if (Flags & EClassCastFlags::MapProperty)
-	{
-		UEMapProperty MemberAsMapProperty = Member.Cast<UEMapProperty>();
+    return "class UObject*";
+  } else if (Settings::EngineCore::bEnableEncryptedObjectPropertySupport &&
+             Flags & EClassCastFlags::ObjectPropertyBase) {
+    if (UEClass PropertyClass =
+            Member.Cast<UEObjectProperty>().GetPropertyClass())
+      return std::format("TEncryptedObjPtr<class {}>",
+                         GetStructPrefixedName(PropertyClass));
 
-		return std::format("TMap<{}, {}>", GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetKeyProperty(), PackageIndex), GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetValueProperty(), PackageIndex));
-	}
-	else if (Flags & EClassCastFlags::SetProperty)
-	{
-		return std::format("TSet<{}>", GetMemberTypeStringWithoutConst(Member.Cast<UESetProperty>().GetElementProperty(), PackageIndex));
-	}
-	else if (Flags & EClassCastFlags::EnumProperty)
-	{
-		if (UEEnum Enum = Member.Cast<UEEnumProperty>().GetEnum())
-			return GetEnumPrefixedName(Enum);
+    return "TEncryptedObjPtr<class UObject>";
+  } else if (Flags & EClassCastFlags::MapProperty) {
+    UEMapProperty MemberAsMapProperty = Member.Cast<UEMapProperty>();
 
-		return GetMemberTypeStringWithoutConst(Member.Cast<UEEnumProperty>().GetUnderlayingProperty(), PackageIndex);
-	}
-	else if (Flags & EClassCastFlags::InterfaceProperty)
-	{
-		if (UEClass PropertyClass = Member.Cast<UEInterfaceProperty>().GetPropertyClass())
-			return std::format("TScriptInterface<class {}>", GetStructPrefixedName(PropertyClass));
+    return std::format(
+        "TMap<{}, {}>",
+        GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetKeyProperty(),
+                                        PackageIndex),
+        GetMemberTypeStringWithoutConst(MemberAsMapProperty.GetValueProperty(),
+                                        PackageIndex));
+  } else if (Flags & EClassCastFlags::SetProperty) {
+    return std::format(
+        "TSet<{}>",
+        GetMemberTypeStringWithoutConst(
+            Member.Cast<UESetProperty>().GetElementProperty(), PackageIndex));
+  } else if (Flags & EClassCastFlags::EnumProperty) {
+    if (UEEnum Enum = Member.Cast<UEEnumProperty>().GetEnum())
+      return GetEnumPrefixedName(Enum);
 
-		return "TScriptInterface<class IInterface>";
-	}
-	else if (Flags & EClassCastFlags::DelegateProperty)
-	{
-		if (UEFunction SignatureFunc = Member.Cast<UEDelegateProperty>().GetSignatureFunction()) [[likely]]
-			return std::format("TDelegate<{}>", GetFunctionSignature(SignatureFunc));
+    return GetMemberTypeStringWithoutConst(
+        Member.Cast<UEEnumProperty>().GetUnderlayingProperty(), PackageIndex);
+  } else if (Flags & EClassCastFlags::InterfaceProperty) {
+    if (UEClass PropertyClass =
+            Member.Cast<UEInterfaceProperty>().GetPropertyClass())
+      return std::format("TScriptInterface<class {}>",
+                         GetStructPrefixedName(PropertyClass));
 
-		return "TDelegate<void()>";
-	}
-	else if (Flags & EClassCastFlags::MulticastInlineDelegateProperty)
-	{
-		if (UEFunction SignatureFunc = Member.Cast<UEMulticastInlineDelegateProperty>().GetSignatureFunction()) [[likely]]
-			return std::format("TMulticastInlineDelegate<{}>", GetFunctionSignature(SignatureFunc));
+    return "TScriptInterface<class IInterface>";
+  } else if (Flags & EClassCastFlags::DelegateProperty) {
+    if (UEFunction SignatureFunc =
+            Member.Cast<UEDelegateProperty>().GetSignatureFunction()) [[likely]]
+      return std::format("TDelegate<{}>", GetFunctionSignature(SignatureFunc));
 
-		return "TMulticastInlineDelegate<void()>";
-	}
-	else if (Flags & EClassCastFlags::FieldPathProperty)
-	{
-		if (Settings::Internal::bIsObjPtrInsteadOfFieldPathProperty)
-		{
-			if (UEClass PropertyClass = Member.Cast<UEObjectProperty>().GetPropertyClass())
-				return std::format("class {}*", GetStructPrefixedName(PropertyClass));
+    return "TDelegate<void()>";
+  } else if (Flags & EClassCastFlags::MulticastInlineDelegateProperty) {
+    if (UEFunction SignatureFunc =
+            Member.Cast<UEMulticastInlineDelegateProperty>()
+                .GetSignatureFunction()) [[likely]]
+      return std::format("TMulticastInlineDelegate<{}>",
+                         GetFunctionSignature(SignatureFunc));
 
-			return "class UObject*";
-		}
+    return "TMulticastInlineDelegate<void()>";
+  } else if (Flags & EClassCastFlags::FieldPathProperty) {
+    if (Settings::Internal::bIsObjPtrInsteadOfFieldPathProperty) {
+      if (UEClass PropertyClass =
+              Member.Cast<UEObjectProperty>().GetPropertyClass())
+        return std::format("class {}*", GetStructPrefixedName(PropertyClass));
 
-		return std::format("TFieldPath<class {}>", Member.Cast<UEFieldPathProperty>().GetFieldClass().GetCppName());
-	}
-	else if (Flags & EClassCastFlags::OptionalProperty)
-	{
-		UEProperty ValueProperty = Member.Cast<UEOptionalProperty>().GetValueProperty();
+      return "class UObject*";
+    }
 
-		/* Check if there is an additional 'bool' flag in the TOptional to check if the value is set */
-		if (Member.GetSize() > ValueProperty.GetSize()) [[likely]]
-			return std::format("TOptional<{}>", GetMemberTypeStringWithoutConst(ValueProperty, PackageIndex));
+    return std::format(
+        "TFieldPath<class {}>",
+        Member.Cast<UEFieldPathProperty>().GetFieldClass().GetCppName());
+  } else if (Flags & EClassCastFlags::OptionalProperty) {
+    UEProperty ValueProperty =
+        Member.Cast<UEOptionalProperty>().GetValueProperty();
 
-		return std::format("TOptional<{}, true>", GetMemberTypeStringWithoutConst(ValueProperty, PackageIndex));
-	}
-	else if (Flags & EClassCastFlags::Utf8StrProperty)
-	{
-		return "FUtf8String";
-	}
-	else if (Flags & EClassCastFlags::AnsiStrProperty)
-	{
-		return "FUtf8String";
-	}
-	else
-	{
-		if (bOutIsUnknownProperty)
-			*bOutIsUnknownProperty = true;
+    /* Check if there is an additional 'bool' flag in the TOptional to check if
+     * the value is set */
+    if (Member.GetSize() > ValueProperty.GetSize()) [[likely]]
+      return std::format("TOptional<{}>", GetMemberTypeStringWithoutConst(
+                                              ValueProperty, PackageIndex));
 
-		/* When changing this also change 'GetUnknownProperties()' */
-		return (Class ? Class.GetCppName() : FieldClass.GetCppName()) + "_";
-	}
+    return std::format("TOptional<{}, true>", GetMemberTypeStringWithoutConst(
+                                                  ValueProperty, PackageIndex));
+  } else if (Flags & EClassCastFlags::Utf8StrProperty) {
+    return "FUtf8String";
+  } else if (Flags & EClassCastFlags::AnsiStrProperty) {
+    return "FUtf8String";
+  } else {
+    if (bOutIsUnknownProperty)
+      *bOutIsUnknownProperty = true;
+
+    /* When changing this also change 'GetUnknownProperties()' */
+    return (Class ? Class.GetCppName() : FieldClass.GetCppName()) + "_";
+  }
 }
 
-std::string CppGenerator::GetFunctionSignature(UEFunction Func)
-{
-	std::string RetType = "void";
+std::string CppGenerator::GetFunctionSignature(UEFunction Func) {
+  std::string RetType = "void";
 
-	std::string OutParameters;
+  std::string OutParameters;
 
-	bool bIsFirstParam = true;
+  bool bIsFirstParam = true;
 
-	std::vector<UEProperty> Params = Func.GetProperties();
-	std::sort(Params.begin(), Params.end(), CompareUnrealProperties);
+  std::vector<UEProperty> Params = Func.GetProperties();
+  std::sort(Params.begin(), Params.end(), CompareUnrealProperties);
 
-	for (UEProperty Param : Params)
-	{
-		std::string Type = GetMemberTypeString(Param);
+  for (UEProperty Param : Params) {
+    std::string Type = GetMemberTypeString(Param);
 
-		const bool bIsConst = Param.HasPropertyFlags(EPropertyFlags::ConstParm);
+    const bool bIsConst = Param.HasPropertyFlags(EPropertyFlags::ConstParm);
 
-		if (Param.HasPropertyFlags(EPropertyFlags::ReturnParm))
-		{
-			if (bIsConst)
-				RetType = "const " + Type;
+    if (Param.HasPropertyFlags(EPropertyFlags::ReturnParm)) {
+      if (bIsConst)
+        RetType = "const " + Type;
 
-			continue;
-		}
+      continue;
+    }
 
-		const bool bIsRef = Param.HasPropertyFlags(EPropertyFlags::ReferenceParm);
-		const bool bIsOut = bIsRef || Param.HasPropertyFlags(EPropertyFlags::OutParm);
-		const bool bIsMoveType = Param.IsType(EClassCastFlags::StructProperty | EClassCastFlags::ArrayProperty | EClassCastFlags::StrProperty | EClassCastFlags::MapProperty | EClassCastFlags::SetProperty);
+    const bool bIsRef = Param.HasPropertyFlags(EPropertyFlags::ReferenceParm);
+    const bool bIsOut =
+        bIsRef || Param.HasPropertyFlags(EPropertyFlags::OutParm);
+    const bool bIsMoveType = Param.IsType(
+        EClassCastFlags::StructProperty | EClassCastFlags::ArrayProperty |
+        EClassCastFlags::StrProperty | EClassCastFlags::MapProperty |
+        EClassCastFlags::SetProperty);
 
-		if (bIsConst && (!bIsOut || bIsRef))
-			Type = "const " + Type;
+    if (bIsConst && (!bIsOut || bIsRef))
+      Type = "const " + Type;
 
-		if (bIsOut)
-			Type += bIsRef ? '&' : '*';
+    if (bIsOut)
+      Type += bIsRef ? '&' : '*';
 
-		if (!bIsOut && !bIsRef && bIsMoveType)
-		{
-			Type += "&";
+    if (!bIsOut && !bIsRef && bIsMoveType) {
+      Type += "&";
 
-			if (!bIsConst)
-				Type = "const " + Type;
-		}
+      if (!bIsConst)
+        Type = "const " + Type;
+    }
 
-		std::string ParamName = Param.GetValidName();
+    std::string ParamName = Param.GetValidName();
 
-		if (!bIsFirstParam)
-			OutParameters += ", ";
+    if (!bIsFirstParam)
+      OutParameters += ", ";
 
-		OutParameters += Type + " " + ParamName;
+    OutParameters += Type + " " + ParamName;
 
-		bIsFirstParam = false;
-	}
+    bIsFirstParam = false;
+  }
 
-	return RetType + "(" + OutParameters + ")";
+  return RetType + "(" + OutParameters + ")";
 }
 
+std::unordered_map<std::string, UEProperty>
+CppGenerator::GetUnknownProperties() {
+  std::unordered_map<std::string, UEProperty> PropertiesWithNames;
 
-std::unordered_map<std::string, UEProperty> CppGenerator::GetUnknownProperties()
-{
-	std::unordered_map<std::string, UEProperty> PropertiesWithNames;
+  for (UEObject Obj : ObjectArray()) {
+    if (!Obj.IsA(EClassCastFlags::Struct))
+      continue;
 
-	for (UEObject Obj : ObjectArray())
-	{
-		if (!Obj.IsA(EClassCastFlags::Struct))
-			continue;
+    for (UEProperty Prop : Obj.Cast<UEStruct>().GetProperties()) {
+      bool bIsUnknownProperty = false;
+      const std::string TypeName =
+          GetMemberTypeStringWithoutConst(Prop, -1, &bIsUnknownProperty);
 
-		for (UEProperty Prop : Obj.Cast<UEStruct>().GetProperties())
-		{
-			bool bIsUnknownProperty = false;
-			const std::string TypeName = GetMemberTypeStringWithoutConst(Prop, -1, &bIsUnknownProperty);
+      if (bIsUnknownProperty)
+        PropertiesWithNames[TypeName] = Prop;
+    }
+  }
 
-			if (bIsUnknownProperty)
-				PropertiesWithNames[TypeName] = Prop;
-		}
-	}
-
-	return PropertiesWithNames;
+  return PropertiesWithNames;
 }
 
-void CppGenerator::GeneratePropertyFixupFile(StreamType& PropertyFixup)
-{
-	WriteFileHead(PropertyFixup, nullptr, EFileType::PropertyFixup, "PROPERTY-FIXUP");
+void CppGenerator::GeneratePropertyFixupFile(StreamType &PropertyFixup) {
+  WriteFileHead(PropertyFixup, nullptr, EFileType::PropertyFixup,
+                "PROPERTY-FIXUP");
 
-	std::unordered_map<std::string, UEProperty> UnknownProperties = GetUnknownProperties();
+  std::unordered_map<std::string, UEProperty> UnknownProperties =
+      GetUnknownProperties();
 
-	for (const auto& [Name, Property] : UnknownProperties)
-	{
-		PropertyFixup << std::format("\nclass alignas(0x{:02X}) {}\n{{\n\tuint8_t Pad[0x{:X}];\n}};\n", Property.GetAlignment(), Name, Property.GetSize());
-	}
+  for (const auto &[Name, Property] : UnknownProperties) {
+    PropertyFixup << std::format(
+        "\nclass alignas(0x{:02X}) {}\n{{\n\tuint8_t Pad[0x{:X}];\n}};\n",
+        Property.GetAlignment(), Name, Property.GetSize());
+  }
 
-	WriteFileEnd(PropertyFixup, EFileType::PropertyFixup);
+  WriteFileEnd(PropertyFixup, EFileType::PropertyFixup);
 }
 
-void CppGenerator::GenerateEnumFwdDeclarations(StreamType& ClassOrStructFile, PackageInfoHandle Package, bool bIsClassFile)
-{
-	const std::vector<std::pair<int32, bool>>& FwdDeclarations = Package.GetEnumForwardDeclarations();
+void CppGenerator::GenerateEnumFwdDeclarations(StreamType &ClassOrStructFile,
+                                               PackageInfoHandle Package,
+                                               bool bIsClassFile) {
+  const std::vector<std::pair<int32, bool>> &FwdDeclarations =
+      Package.GetEnumForwardDeclarations();
 
-	for (const auto [EnumIndex, bIsForClassFile] : FwdDeclarations)
-	{
-		if (bIsForClassFile != bIsClassFile)
-			continue;
+  for (const auto [EnumIndex, bIsForClassFile] : FwdDeclarations) {
+    if (bIsForClassFile != bIsClassFile)
+      continue;
 
-		EnumWrapper Enum = EnumWrapper(ObjectArray::GetByIndex<UEEnum>(EnumIndex));
+    EnumWrapper Enum = EnumWrapper(ObjectArray::GetByIndex<UEEnum>(EnumIndex));
 
-		ClassOrStructFile << std::format("enum class {} : {};\n", GetEnumPrefixedName(Enum), GetEnumUnderlayingType(Enum));
-	}
+    ClassOrStructFile << std::format("enum class {} : {};\n",
+                                     GetEnumPrefixedName(Enum),
+                                     GetEnumUnderlayingType(Enum));
+  }
 }
 
-void CppGenerator::GenerateNameCollisionsInl(StreamType& NameCollisionsFile)
-{
-	namespace CppSettings = Settings::CppGenerator;
+void CppGenerator::GenerateNameCollisionsInl(StreamType &NameCollisionsFile) {
+  namespace CppSettings = Settings::CppGenerator;
 
-	WriteFileHead(NameCollisionsFile, nullptr, EFileType::NameCollisionsInl, "FORWARD DECLARATIONS");
+  WriteFileHead(NameCollisionsFile, nullptr, EFileType::NameCollisionsInl,
+                "FORWARD DECLARATIONS");
 
-	const StructManager::OverrideMapType& StructInfoMap = StructManager::GetStructInfos();
-	const EnumManager::OverrideMaptType& EnumInfoMap = EnumManager::GetEnumInfos();
+  const StructManager::OverrideMapType &StructInfoMap =
+      StructManager::GetStructInfos();
+  const EnumManager::OverrideMaptType &EnumInfoMap =
+      EnumManager::GetEnumInfos();
 
-	std::unordered_map<int32 /* PackageIdx */, std::pair<std::string, int32>> PackagesAndForwardDeclarations;
+  std::unordered_map<int32 /* PackageIdx */, std::pair<std::string, int32>>
+      PackagesAndForwardDeclarations;
 
-	for (const auto& [Index, Info] : StructInfoMap)
-	{
-		if (StructManager::IsStructNameUnique(Info.Name))
-			continue;
+  for (const auto &[Index, Info] : StructInfoMap) {
+    if (StructManager::IsStructNameUnique(Info.Name))
+      continue;
 
-		UEStruct Struct = ObjectArray::GetByIndex<UEStruct>(Index);
+    UEStruct Struct = ObjectArray::GetByIndex<UEStruct>(Index);
 
-		if (Struct.IsA(EClassCastFlags::Function))
-			continue;
+    if (Struct.IsA(EClassCastFlags::Function))
+      continue;
 
-		auto& [ForwardDeclarations, Count] = PackagesAndForwardDeclarations[Struct.GetPackageIndex()];
+    auto &[ForwardDeclarations, Count] =
+        PackagesAndForwardDeclarations[Struct.GetPackageIndex()];
 
-		ForwardDeclarations += std::format("\t{} {};\n", Struct.IsA(EClassCastFlags::Class) ? "class" : "struct", Struct.GetCppName());
-		Count++;
-	}
+    ForwardDeclarations += std::format(
+        "\t{} {};\n", Struct.IsA(EClassCastFlags::Class) ? "class" : "struct",
+        Struct.GetCppName());
+    Count++;
+  }
 
-	for (const auto& [Index, Info] : EnumInfoMap)
-	{
-		if (EnumManager::IsEnumNameUnique(Info))
-			continue;
+  for (const auto &[Index, Info] : EnumInfoMap) {
+    if (EnumManager::IsEnumNameUnique(Info))
+      continue;
 
-		UEEnum Enum = ObjectArray::GetByIndex<UEEnum>(Index);
+    UEEnum Enum = ObjectArray::GetByIndex<UEEnum>(Index);
 
-		auto& [ForwardDeclarations, Count] = PackagesAndForwardDeclarations[Enum.GetPackageIndex()];
+    auto &[ForwardDeclarations, Count] =
+        PackagesAndForwardDeclarations[Enum.GetPackageIndex()];
 
-		ForwardDeclarations += std::format("\tenum class {} : {};\n", Enum.GetEnumPrefixedName(), GetEnumUnderlayingType(Enum));
-		Count++;
-	}
+    ForwardDeclarations +=
+        std::format("\tenum class {} : {};\n", Enum.GetEnumPrefixedName(),
+                    GetEnumUnderlayingType(Enum));
+    Count++;
+  }
 
-	bool bHasSingleLineForwardDeclarations = false;
+  bool bHasSingleLineForwardDeclarations = false;
 
-	for (const auto& [PackageIndex, ForwardDeclarations] : PackagesAndForwardDeclarations)
-	{
-		std::string ForwardDeclString = ForwardDeclarations.first.substr(0, ForwardDeclarations.first.size() - 1);
-		std::string PackageName = PackageManager::GetName(PackageIndex);
+  for (const auto &[PackageIndex, ForwardDeclarations] :
+       PackagesAndForwardDeclarations) {
+    std::string ForwardDeclString = ForwardDeclarations.first.substr(
+        0, ForwardDeclarations.first.size() - 1);
+    std::string PackageName = PackageManager::GetName(PackageIndex);
 
-		/* Only print packages with a single forward declaration at first */
-		if (ForwardDeclarations.second > 1)
-			continue;
+    /* Only print packages with a single forward declaration at first */
+    if (ForwardDeclarations.second > 1)
+      continue;
 
-		bHasSingleLineForwardDeclarations = true;
+    bHasSingleLineForwardDeclarations = true;
 
-		NameCollisionsFile << std::format("\nnamespace {} {{ {} }}\n", PackageName, ForwardDeclString.c_str() + 1);
-	}
+    NameCollisionsFile << std::format("\nnamespace {} {{ {} }}\n", PackageName,
+                                      ForwardDeclString.c_str() + 1);
+  }
 
-	if (bHasSingleLineForwardDeclarations)
-		NameCollisionsFile << "\n";
+  if (bHasSingleLineForwardDeclarations)
+    NameCollisionsFile << "\n";
 
-	for (const auto& [PackageIndex, ForwardDeclarations] : PackagesAndForwardDeclarations)
-	{
-		std::string ForwardDeclString = ForwardDeclarations.first.substr(0, ForwardDeclarations.first.size() - 1);
-		std::string PackageName = PackageManager::GetName(PackageIndex);
+  for (const auto &[PackageIndex, ForwardDeclarations] :
+       PackagesAndForwardDeclarations) {
+    std::string ForwardDeclString = ForwardDeclarations.first.substr(
+        0, ForwardDeclarations.first.size() - 1);
+    std::string PackageName = PackageManager::GetName(PackageIndex);
 
-		/* Now print all packages with several forward declarations */
-		if (ForwardDeclarations.second <= 1)
-			continue;
+    /* Now print all packages with several forward declarations */
+    if (ForwardDeclarations.second <= 1)
+      continue;
 
-		NameCollisionsFile << std::format(R"(
+    NameCollisionsFile << std::format(R"(
 namespace {}
 {{
 {}
 }}
-)", PackageName, ForwardDeclString);
-	}
+)",
+                                      PackageName, ForwardDeclString);
+  }
 
-	WriteFileEnd(NameCollisionsFile, EFileType::NameCollisionsInl);
+  WriteFileEnd(NameCollisionsFile, EFileType::NameCollisionsInl);
 }
 
-void CppGenerator::GenerateDebugAssertions(StreamType& AssertionStream)
-{
-	WriteFileHead(AssertionStream, nullptr, EFileType::DebugAssertions, "Debug assertions to verify member-offsets and struct-sizes");
+void CppGenerator::GenerateDebugAssertions(StreamType &AssertionStream) {
+  WriteFileHead(AssertionStream, nullptr, EFileType::DebugAssertions,
+                "Debug assertions to verify member-offsets and struct-sizes");
 
-	auto GenerateAssertionsForStruct = [](StreamType& AssertionStream, const StructWrapper& Struct, const std::string& ParamStructName = "")
-	{
-		const std::string UniquePrefixedName = ParamStructName.empty() ? GetStructPrefixedName(Struct) : ParamStructName;
+  auto GenerateAssertionsForStruct =
+      [](StreamType &AssertionStream, const StructWrapper &Struct,
+         const std::string &ParamStructName = "") {
+        const std::string UniquePrefixedName =
+            ParamStructName.empty() ? GetStructPrefixedName(Struct)
+                                    : ParamStructName;
 
-		AssertionStream << std::format("\\\n/* {} {} */ \\\n", (Struct.IsClass() ? "class" : "struct"), UniquePrefixedName);
+        AssertionStream << std::format("\\\n/* {} {} */ \\\n",
+                                       (Struct.IsClass() ? "class" : "struct"),
+                                       UniquePrefixedName);
 
-		// Alignment assertions
-		AssertionStream << std::format("static_assert(alignof({}) == 0x{:06X}); \\\n", UniquePrefixedName, Struct.GetAlignment());
+        // Alignment assertions
+        AssertionStream << std::format(
+            "static_assert(alignof({}) == 0x{:06X}); \\\n", UniquePrefixedName,
+            Struct.GetAlignment());
 
-		const int32 StructSize = Struct.GetSize();
+        const int32 StructSize = Struct.GetSize();
 
-		// Size assertions
-		AssertionStream << std::format("static_assert(sizeof({}) == 0x{:06X}); \\\n", UniquePrefixedName, (StructSize > 0x0 ? StructSize : 0x1));
+        // Size assertions
+        AssertionStream << std::format(
+            "static_assert(sizeof({}) == 0x{:06X}); \\\n", UniquePrefixedName,
+            (StructSize > 0x0 ? StructSize : 0x1));
 
-		AssertionStream << "\\\n";
+        AssertionStream << "\\\n";
 
-		// Member offset assertions
-		const MemberManager Members = Struct.GetMembers();
+        // Member offset assertions
+        const MemberManager Members = Struct.GetMembers();
 
-		for (const PropertyWrapper& Member : Members.IterateMembers())
-		{
-			if (Member.IsStatic() || Member.IsZeroSizedMember() || Member.IsBitField())
-				continue;
+        for (const PropertyWrapper &Member : Members.IterateMembers()) {
+          if (Member.IsStatic() || Member.IsZeroSizedMember() ||
+              Member.IsBitField())
+            continue;
 
-			AssertionStream << std::format("static_assert(offsetof({}, {}) == 0x{:06X}); \\\n", UniquePrefixedName, Member.GetName(), Member.GetOffset());
-		}
+          AssertionStream << std::format(
+              "static_assert(offsetof({}, {}) == 0x{:06X}); \\\n",
+              UniquePrefixedName, Member.GetName(), Member.GetOffset());
+        }
 
-		AssertionStream << "\\\n";
-	};
+        AssertionStream << "\\\n";
+      };
 
-	DependencyManager::OnVisitCallbackType GenerateStructAssertionsCallback = [&AssertionStream, GenerateAssertionsForStruct](int32 Index) -> void
-	{
-		GenerateAssertionsForStruct(AssertionStream, ObjectArray::GetByIndex<UEStruct>(Index));
-	};
+  DependencyManager::OnVisitCallbackType GenerateStructAssertionsCallback =
+      [&AssertionStream, GenerateAssertionsForStruct](int32 Index) -> void {
+    GenerateAssertionsForStruct(AssertionStream,
+                                ObjectArray::GetByIndex<UEStruct>(Index));
+  };
 
-	DependencyManager::OnVisitCallbackType GenerateParamStructAssertionsCallback = [&AssertionStream, GenerateAssertionsForStruct](int32 ClassIndex) -> void
-	{
-		const StructWrapper Class = ObjectArray::GetByIndex<UEClass>(ClassIndex);
+  DependencyManager::OnVisitCallbackType GenerateParamStructAssertionsCallback =
+      [&AssertionStream,
+       GenerateAssertionsForStruct](int32 ClassIndex) -> void {
+    const StructWrapper Class = ObjectArray::GetByIndex<UEClass>(ClassIndex);
 
-		const MemberManager Members = Class.GetMembers();
+    const MemberManager Members = Class.GetMembers();
 
-		for (const FunctionWrapper& Func : Members.IterateFunctions())
-		{
-			if (Func.GetFunctionFlags() & EFunctionFlags::Delegate)
-				continue;
+    for (const FunctionWrapper &Func : Members.IterateFunctions()) {
+      if (Func.GetFunctionFlags() & EFunctionFlags::Delegate)
+        continue;
 
-			if (!Func.IsPredefined() && Func.GetParamStructSize() > 0x0)
-				GenerateAssertionsForStruct(AssertionStream, Func.AsStruct(), Func.GetParamStructName());
-		}
-	};
+      if (!Func.IsPredefined() && Func.GetParamStructSize() > 0x0)
+        GenerateAssertionsForStruct(AssertionStream, Func.AsStruct(),
+                                    Func.GetParamStructName());
+    }
+  };
 
-	for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos())
-	{
-		const std::string PackageName = Package.GetName();
+  for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos()) {
+    const std::string PackageName = Package.GetName();
 
-		if (Package.HasStructs())
-		{
-			const DependencyManager& Structs = Package.GetSortedStructs();
+    if (Package.HasStructs()) {
+      const DependencyManager &Structs = Package.GetSortedStructs();
 
-			AssertionStream << std::format("\n#define {}_STRUCTS_{} \\\n", Settings::Debug::AssertionMacroPrefix, PackageName);
+      AssertionStream << std::format("\n#define {}_STRUCTS_{} \\\n",
+                                     Settings::Debug::AssertionMacroPrefix,
+                                     PackageName);
 
-			Structs.VisitAllNodesWithCallback(GenerateStructAssertionsCallback);
-		}
+      Structs.VisitAllNodesWithCallback(GenerateStructAssertionsCallback);
+    }
 
-		if (Package.HasClasses())
-		{
-			const DependencyManager& Classes = Package.GetSortedClasses();
+    if (Package.HasClasses()) {
+      const DependencyManager &Classes = Package.GetSortedClasses();
 
-			AssertionStream << std::format("\n#define {}_CLASSES_{} \\\n", Settings::Debug::AssertionMacroPrefix, PackageName);
-			Classes.VisitAllNodesWithCallback(GenerateStructAssertionsCallback);
+      AssertionStream << std::format("\n#define {}_CLASSES_{} \\\n",
+                                     Settings::Debug::AssertionMacroPrefix,
+                                     PackageName);
+      Classes.VisitAllNodesWithCallback(GenerateStructAssertionsCallback);
 
-			AssertionStream << std::format("\n#define {}_PARAMS_{} \\\n", Settings::Debug::AssertionMacroPrefix, PackageName);
-			Classes.VisitAllNodesWithCallback(GenerateParamStructAssertionsCallback);
-		}
-	}
+      AssertionStream << std::format("\n#define {}_PARAMS_{} \\\n",
+                                     Settings::Debug::AssertionMacroPrefix,
+                                     PackageName);
+      Classes.VisitAllNodesWithCallback(GenerateParamStructAssertionsCallback);
+    }
+  }
 
-	WriteFileEnd(AssertionStream, EFileType::DebugAssertions);
+  WriteFileEnd(AssertionStream, EFileType::DebugAssertions);
 }
 
-void CppGenerator::GenerateSDKHeader(StreamType& SdkHpp)
-{
-	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
-	{
-		const std::string Prefix = GetEffectiveFilePrefix();
+void CppGenerator::GenerateSDKHeader(StreamType &SdkHpp) {
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    const std::string Prefix = GetEffectiveFilePrefix();
 
-		WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp, "Includes the entire SDK");
-		SdkHpp << "#include <set>\n#include <string>\n\n";
-		SdkHpp << std::format("#include \"SDK/{}Basic.hpp\"\n\n", Prefix);
+    WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp,
+                  "Includes the entire SDK");
+    SdkHpp << "#include <set>\n#include <string>\n\n";
+    SdkHpp << std::format("#include \"SDK/{}Basic.hpp\"\n\n", Prefix);
 
-		std::unordered_set<int32> IncludedParams;
+    std::unordered_set<int32> IncludedStructs;
+    std::unordered_set<int32> IncludedClasses;
+    std::unordered_set<int32> IncludedParams;
 
-		auto ForEachElementCallback = [&SdkHpp, &Prefix, &IncludedParams](const PackageManagerIterationParams& OldParams, const PackageManagerIterationParams& NewParams, bool bIsStruct) -> void
-		{
-			PackageInfoHandle CurrentPackage = PackageManager::GetInfo(NewParams.RequiredPackage);
+    auto ForEachElementCallback =
+        [&SdkHpp, &Prefix, &IncludedStructs, &IncludedClasses,
+         &IncludedParams](const PackageManagerIterationParams &OldParams,
+                          const PackageManagerIterationParams &NewParams,
+                          bool bIsStruct) -> void {
+      PackageInfoHandle CurrentPackage =
+          PackageManager::GetInfo(NewParams.RequiredPackage);
+      if (CurrentPackage.IsEmpty())
+        return;
 
-			const bool bHasClassesFile = CurrentPackage.HasClasses();
-			const bool bHasStructsFile = (CurrentPackage.HasStructs() || CurrentPackage.HasEnums());
-			const bool bHasFunctionsFile = CurrentPackage.HasFunctions();
-			const std::string PkgName = Prefix + CurrentPackage.GetName();
+      const int32 PkgIdx = CurrentPackage.GetIndex();
+      const std::string PkgName = Prefix + CurrentPackage.GetName();
 
-			if (bIsStruct && bHasStructsFile)
-				SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", PkgName);
+      if (bIsStruct && IncludedStructs.insert(PkgIdx).second)
+        SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", PkgName);
 
-			if (!bIsStruct && bHasClassesFile)
-			{
-				SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n", PkgName);
-				if (bHasFunctionsFile && IncludedParams.insert(CurrentPackage.GetIndex()).second)
-					SdkHpp << std::format("#include \"SDK/{}_parameters.hpp\"\n", PkgName);
-			}
-		};
+      if (!bIsStruct && IncludedClasses.insert(PkgIdx).second) {
+        if (IncludedStructs.insert(PkgIdx).second)
+          SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", PkgName);
+        SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n", PkgName);
+        if (IncludedParams.insert(PkgIdx).second)
+          SdkHpp << std::format("#include \"SDK/{}_parameters.hpp\"\n",
+                                PkgName);
+      }
+    };
 
-		PackageManager::IterateDependencies(ForEachElementCallback);
+    PackageManager::IterateDependencies(ForEachElementCallback);
 
-		for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos())
-		{
-			if (Package.IsEmpty() || !Package.HasFunctions())
-				continue;
+    for (PackageInfoHandle Package :
+         PackageManager::IterateOverPackageInfos()) {
+      if (Package.IsEmpty())
+        continue;
 
-			if (IncludedParams.insert(Package.GetIndex()).second)
-				SdkHpp << std::format("#include \"SDK/{}{}_parameters.hpp\"\n", Prefix, Package.GetName());
-		}
+      const int32 PkgIdx = Package.GetIndex();
+      const std::string PkgName = Prefix + Package.GetName();
 
-		WriteFileEnd(SdkHpp, EFileType::SdkHpp);
-		return;
-	}
+      if (IncludedStructs.insert(PkgIdx).second)
+        SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", PkgName);
+      if (IncludedClasses.insert(PkgIdx).second)
+        SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n", PkgName);
+      if (IncludedParams.insert(PkgIdx).second)
+        SdkHpp << std::format("#include \"SDK/{}_parameters.hpp\"\n", PkgName);
+    }
 
-	WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp, "Includes the entire SDK. Include files directly for faster compilation!");
+    WriteFileEnd(SdkHpp, EFileType::SdkHpp);
+    return;
+  }
 
+  WriteFileHead(SdkHpp, nullptr, EFileType::SdkHpp,
+                "Includes the entire SDK. Include files directly for faster "
+                "compilation!");
 
-	auto ForEachElementCallback = [&SdkHpp](const PackageManagerIterationParams& OldParams, const PackageManagerIterationParams& NewParams, bool bIsStruct) -> void
-	{
-		PackageInfoHandle CurrentPackage = PackageManager::GetInfo(NewParams.RequiredPackage);
+  auto ForEachElementCallback =
+      [&SdkHpp](const PackageManagerIterationParams &OldParams,
+                const PackageManagerIterationParams &NewParams,
+                bool bIsStruct) -> void {
+    PackageInfoHandle CurrentPackage =
+        PackageManager::GetInfo(NewParams.RequiredPackage);
 
-		const bool bHasClassesFile = CurrentPackage.HasClasses();
-		const bool bHasStructsFile = (CurrentPackage.HasStructs() || CurrentPackage.HasEnums());
+    const bool bHasClassesFile = CurrentPackage.HasClasses();
+    const bool bHasStructsFile =
+        (CurrentPackage.HasStructs() || CurrentPackage.HasEnums());
 
-		if (bIsStruct && bHasStructsFile)
-			SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n", CurrentPackage.GetName());
+    if (bIsStruct && bHasStructsFile)
+      SdkHpp << std::format("#include \"SDK/{}_structs.hpp\"\n",
+                            CurrentPackage.GetName());
 
-		if (!bIsStruct && bHasClassesFile)
-			SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n", CurrentPackage.GetName());
-	};
+    if (!bIsStruct && bHasClassesFile)
+      SdkHpp << std::format("#include \"SDK/{}_classes.hpp\"\n",
+                            CurrentPackage.GetName());
+  };
 
-	PackageManager::IterateDependencies(ForEachElementCallback);
+  PackageManager::IterateDependencies(ForEachElementCallback);
 
-
-	WriteFileEnd(SdkHpp, EFileType::SdkHpp);
+  WriteFileEnd(SdkHpp, EFileType::SdkHpp);
 }
 
-void CppGenerator::WriteFileHead(StreamType& File, PackageInfoHandle Package, EFileType Type, const std::string& CustomFileComment, const std::string& CustomIncludes)
-{
-	namespace CppSettings = Settings::CppGenerator;
+void CppGenerator::WriteSDKGenSectionBanner(StreamType &File,
+                                            const char *Label) {
+  const std::string Line =
+      std::format("//{} {} {}\n", std::string(29, '-'),
+                  Settings::CppGenerator::SDKBannerTag, std::string(30, '-'));
+  File << Line << "//" << Label << "\n" << Line;
+}
 
-	if constexpr (CppSettings::bUseSDKGenFormat)
-	{
-		if (Type != EFileType::Functions && Type != EFileType::BasicCpp)
-			File << "#pragma once\n\n";
+void CppGenerator::WriteFileHead(StreamType &File, PackageInfoHandle Package,
+                                 EFileType Type,
+                                 const std::string &CustomFileComment,
+                                 const std::string &CustomIncludes) {
+  namespace CppSettings = Settings::CppGenerator;
 
-		File << std::format(R"(/********************************************
- * SDK Generated by: iOS-Dumper-7 (SDKGen)
+  if constexpr (CppSettings::bUseSDKGenFormat) {
+    if (Type != EFileType::Functions && Type != EFileType::BasicCpp)
+      File << "#pragma once\n\n";
+
+    File << std::format(R"(/********************************************
+ * SDK Generated by: {}
  * Game: {} ({})
  ********************************************/
 
-)", Settings::Generator::GameName, Settings::Generator::GameVersion);
+)",
+                        Settings::CppGenerator::SDKBannerTag,
+                        Settings::Generator::GameName,
+                        Settings::Generator::GameVersion);
 
-		if (!CustomIncludes.empty())
-			File << CustomIncludes << "\n";
+    if (!CustomIncludes.empty())
+      File << CustomIncludes << "\n";
 
-		if (Type == EFileType::Functions || Type == EFileType::Parameters || Type == EFileType::BasicCpp)
-			File << "#include \"../SDK.hpp\"\n\n";
+    if (Type == EFileType::Functions || Type == EFileType::Parameters ||
+        Type == EFileType::BasicCpp)
+      File << "#include \"../SDK.hpp\"\n\n";
 
-		if (Type == EFileType::SdkHpp)
-			return;
+    if (Type == EFileType::SdkHpp)
+      return;
 
-		if constexpr (Platform::Is32Bit())
-			File << "#pragma pack(push, 0x4)\n";
+    if constexpr (Platform::Is32Bit())
+      File << "#pragma pack(push, 0x4)\n";
 
-		if (!Settings::Config::SDKNamespaceName.empty())
-			File << std::format("namespace {}\n{{\n", Settings::Config::SDKNamespaceName);
+    if (!Settings::Config::SDKNamespaceName.empty())
+      File << std::format("namespace {}\n{{\n",
+                          Settings::Config::SDKNamespaceName);
 
-		return;
-	}
+    /* Section banner: //---- TAG ----\n//Label\n//---- TAG ---- */
+    const char *SectionLabel = nullptr;
+    if (Type == EFileType::Classes)
+      SectionLabel = "Classes";
+    else if (Type == EFileType::Structs)
+      SectionLabel = (Package.IsValidHandle() && Package.HasEnums()) ? "Enums"
+                                                                      : "Structs";
+    else if (Type == EFileType::Parameters)
+      SectionLabel = "Parameters";
+    else if (Type == EFileType::Functions)
+      SectionLabel = "Functions";
 
-	/* Write the utf8 BOM to indicate that this is a utf8 encoded file. */
-	File << "\xEF\xBB\xBF";
+    if (SectionLabel)
+      WriteSDKGenSectionBanner(File, SectionLabel);
 
-	File << R"(#pragma once
+    return;
+  }
+
+  /* Write the utf8 BOM to indicate that this is a utf8 encoded file. */
+  File << "\xEF\xBB\xBF";
+
+  File << R"(#pragma once
 
 /*
 * SDK generated by Dumper-7
@@ -1650,961 +2012,1425 @@ void CppGenerator::WriteFileHead(StreamType& File, PackageInfoHandle Package, EF
 */
 )";
 
-	if (Type == EFileType::SdkHpp)
-		File << std::format("\n// {}\n// {}\n", Settings::Generator::GameName, Settings::Generator::GameVersion);
-	
+  if (Type == EFileType::SdkHpp)
+    File << std::format("\n// {}\n// {}\n", Settings::Generator::GameName,
+                        Settings::Generator::GameVersion);
 
-	File << std::format("\n// {}\n\n", Package.IsValidHandle() ? std::format("Package: {}", Package.GetName()) : CustomFileComment);
+  File << std::format("\n// {}\n\n",
+                      Package.IsValidHandle()
+                          ? std::format("Package: {}", Package.GetName())
+                          : CustomFileComment);
 
+  if (!CustomIncludes.empty())
+    File << CustomIncludes + "\n";
 
-	if (!CustomIncludes.empty())
-		File << CustomIncludes + "\n";
+  if (Type != EFileType::BasicHpp && Type != EFileType::NameCollisionsInl &&
+      Type != EFileType::PropertyFixup && Type != EFileType::SdkHpp &&
+      Type != EFileType::DebugAssertions &&
+      Type != EFileType::UnrealContainers && Type != EFileType::UnicodeLib)
+    File << "#include \"Basic.hpp\"\n";
 
-	if (Type != EFileType::BasicHpp && Type != EFileType::NameCollisionsInl && Type != EFileType::PropertyFixup && Type != EFileType::SdkHpp && Type != EFileType::DebugAssertions && Type != EFileType::UnrealContainers && Type != EFileType::UnicodeLib)
-		File << "#include \"Basic.hpp\"\n";
+  if (Type == EFileType::SdkHpp)
+    File << "#include \"SDK/Basic.hpp\"\n";
 
-	if (Type == EFileType::SdkHpp)
-		File << "#include \"SDK/Basic.hpp\"\n";
+  if (Type == EFileType::BasicHpp) {
+    File << "#include \"../PropertyFixup.hpp\"\n";
+    File << "#include \"../UnrealContainers.hpp\"\n";
 
-	if (Type == EFileType::BasicHpp)
-	{
-		File << "#include \"../PropertyFixup.hpp\"\n";
-		File << "#include \"../UnrealContainers.hpp\"\n";
+    if constexpr (Settings::Debug::bGenerateAssertionFile) {
+      File << "#include \"../Assertions.inl\"\n";
+    }
 
-		if constexpr (Settings::Debug::bGenerateAssertionFile)
-		{
-			File << "#include \"../Assertions.inl\"\n";
-		}
+    if constexpr (Settings::CppGenerator::XORStringInclude) {
+      File << std::format("#include \"{}\"\n",
+                          Settings::CppGenerator::XORStringInclude);
+    }
+  }
 
-		if constexpr (Settings::CppGenerator::XORStringInclude)
-		{
-			File << std::format("#include \"{}\"\n", Settings::CppGenerator::XORStringInclude);
-		}
-	}
+  if (Type == EFileType::BasicCpp) {
+    File << "\n#include \"CoreUObject_classes.hpp\"";
+    File << "\n#include \"CoreUObject_structs.hpp\"\n";
+    File << "#include \"Engine_classes.hpp\"\n";
+  }
 
-	if (Type == EFileType::BasicCpp)
-	{
-		File << "\n#include \"CoreUObject_classes.hpp\"";
-		File << "\n#include \"CoreUObject_structs.hpp\"\n";
-		File << "#include \"Engine_classes.hpp\"\n";
-	}
+  if (Type == EFileType::Functions &&
+      (Package.HasClasses() || Package.HasParameterStructs())) {
+    std::string PackageName = Package.GetName();
 
-	if (Type == EFileType::Functions && (Package.HasClasses() || Package.HasParameterStructs()))
-	{
-		std::string PackageName = Package.GetName();
+    File << "\n";
 
-		File << "\n";
+    if (Package.HasClasses())
+      File << std::format("#include \"{}_classes.hpp\"\n", PackageName);
 
-		if (Package.HasClasses())
-			File << std::format("#include \"{}_classes.hpp\"\n", PackageName);
+    if (Package.HasParameterStructs())
+      File << std::format("#include \"{}_parameters.hpp\"\n", PackageName);
 
-		if (Package.HasParameterStructs())
-			File << std::format("#include \"{}_parameters.hpp\"\n", PackageName);
+    File << "\n";
+  } else if (Package.IsValidHandle()) {
+    File << "\n";
 
-		File << "\n";
-	}
-	else if (Package.IsValidHandle())
-	{
-		File << "\n";
+    const DependencyInfo &Dep = Package.GetPackageDependencies();
+    const DependencyListType &CurrentDependencyList =
+        Type == EFileType::Structs
+            ? Dep.StructsDependencies
+            : (Type == EFileType::Classes ? Dep.ClassesDependencies
+                                          : Dep.ParametersDependencies);
 
-		const DependencyInfo& Dep = Package.GetPackageDependencies();
-		const DependencyListType& CurrentDependencyList = Type == EFileType::Structs ? Dep.StructsDependencies : (Type == EFileType::Classes ? Dep.ClassesDependencies : Dep.ParametersDependencies);
+    bool bAddNewLine = false;
 
-		bool bAddNewLine = false;
+    for (const auto &[PackageIndex, Requirements] : CurrentDependencyList) {
+      bAddNewLine = true;
 
-		for (const auto& [PackageIndex, Requirements] : CurrentDependencyList)
-		{
-			bAddNewLine = true;
+      std::string DependencyName = PackageManager::GetName(PackageIndex);
 
-			std::string DependencyName = PackageManager::GetName(PackageIndex);
+      if (Requirements.bShouldIncludeStructs)
+        File << std::format("#include \"{}_structs.hpp\"\n", DependencyName);
 
-			if (Requirements.bShouldIncludeStructs)
-				File << std::format("#include \"{}_structs.hpp\"\n", DependencyName);
+      if (Requirements.bShouldIncludeClasses)
+        File << std::format("#include \"{}_classes.hpp\"\n", DependencyName);
+    }
 
-			if (Requirements.bShouldIncludeClasses)
-				File << std::format("#include \"{}_classes.hpp\"\n", DependencyName);
-		}
+    if (bAddNewLine)
+      File << "\n";
+  }
 
-		if (bAddNewLine)
-			File << "\n";
-	}
+  if (Type == EFileType::SdkHpp || Type == EFileType::NameCollisionsInl ||
+      Type == EFileType::UnrealContainers || Type == EFileType::UnicodeLib)
+    return; /* No namespace or packing in SDK.hpp or NameCollisions.inl */
 
-	if (Type == EFileType::SdkHpp || Type == EFileType::NameCollisionsInl || Type == EFileType::UnrealContainers || Type == EFileType::UnicodeLib)
-		return; /* No namespace or packing in SDK.hpp or NameCollisions.inl */
+  File << "\n";
 
+  if constexpr (Platform::Is32Bit()) {
+    File << "#pragma pack(push, 0x4)\n";
+  }
 
-	File << "\n";
+  if (!Settings::Config::SDKNamespaceName.empty()) {
+    File << "SDK_NAMESPACE_START\n";
 
-	if constexpr (Platform::Is32Bit())
-	{
-		File << "#pragma pack(push, 0x4)\n";
-	}
-
-	if (!Settings::Config::SDKNamespaceName.empty())
-	{
-		File << "SDK_NAMESPACE_START\n";
-		
-		if (Type == EFileType::Parameters && CppSettings::ParamNamespaceName)
-			File << "SDK_PARAM_NAMESPACE_START\n";
-	}
-	else if constexpr (CppSettings::ParamNamespaceName)
-	{
-		if (Type == EFileType::Parameters)
-			File << "SDK_PARAM_NAMESPACE_START\n";
-	}
+    if (Type == EFileType::Parameters && CppSettings::ParamNamespaceName)
+      File << "SDK_PARAM_NAMESPACE_START\n";
+  } else if constexpr (CppSettings::ParamNamespaceName) {
+    if (Type == EFileType::Parameters)
+      File << "SDK_PARAM_NAMESPACE_START\n";
+  }
 }
 
-void CppGenerator::WriteFileEnd(StreamType& File, EFileType Type)
-{
-	namespace CppSettings = Settings::CppGenerator;
+void CppGenerator::WriteFileEnd(StreamType &File, EFileType Type) {
+  namespace CppSettings = Settings::CppGenerator;
 
-	if constexpr (CppSettings::bUseSDKGenFormat)
-	{
-		if (Type == EFileType::SdkHpp)
-			return;
+  if constexpr (CppSettings::bUseSDKGenFormat) {
+    if (Type == EFileType::SdkHpp)
+      return;
 
-		if (!Settings::Config::SDKNamespaceName.empty())
-			File << "\n}\n";
+    if (!Settings::Config::SDKNamespaceName.empty())
+      File << "\n}\n";
 
-		if constexpr (Platform::Is32Bit())
-			File << "#pragma pack(pop)\n";
+    if constexpr (Platform::Is32Bit())
+      File << "#pragma pack(pop)\n";
 
-		return;
-	}
+    return;
+  }
 
-	if (Type == EFileType::SdkHpp || Type == EFileType::NameCollisionsInl || Type == EFileType::UnrealContainers || Type == EFileType::UnicodeLib)
-		return; /* No namespace or packing in SDK.hpp or NameCollisions.inl */
+  if (Type == EFileType::SdkHpp || Type == EFileType::NameCollisionsInl ||
+      Type == EFileType::UnrealContainers || Type == EFileType::UnicodeLib)
+    return; /* No namespace or packing in SDK.hpp or NameCollisions.inl */
 
-	if (!Settings::Config::SDKNamespaceName.empty())
-	{
-		File << "\n";
+  if (!Settings::Config::SDKNamespaceName.empty()) {
+    File << "\n";
 
-		if (Type == EFileType::Parameters && CppSettings::ParamNamespaceName)
-			File << "SDK_PARAM_NAMESPACE_END\n";
-		
-		File << "SDK_NAMESPACE_END\n";
-	}
-	else if constexpr (CppSettings::ParamNamespaceName)
-	{
-		if (Type == EFileType::Parameters)
-			File << "\nSDK_PARAM_NAMESPACE_START\n";
-	}
+    if (Type == EFileType::Parameters && CppSettings::ParamNamespaceName)
+      File << "SDK_PARAM_NAMESPACE_END\n";
 
-	if constexpr (Platform::Is32Bit())
-	{
-		File << "#pragma pack(pop)\n";
-	}
+    File << "SDK_NAMESPACE_END\n";
+  } else if constexpr (CppSettings::ParamNamespaceName) {
+    if (Type == EFileType::Parameters)
+      File << "\nSDK_PARAM_NAMESPACE_START\n";
+  }
+
+  if constexpr (Platform::Is32Bit()) {
+    File << "#pragma pack(pop)\n";
+  }
 }
 
-void CppGenerator::Generate()
-{
-	// Generate SDK.hpp with sorted packages
-	StreamType SdkHpp(MainFolder / "SDK.hpp");
-	GenerateSDKHeader(SdkHpp);
+void CppGenerator::Generate() {
+  // Generate SDK.hpp with sorted packages
+  StreamType SdkHpp(MainFolder / "SDK.hpp");
+  GenerateSDKHeader(SdkHpp);
 
-	StreamType DebugAssertions;
+  StreamType DebugAssertions;
 
-	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
-	{
-		const std::string Prefix = GetEffectiveFilePrefix();
-		StreamType BasicHpp(Subfolder / (Prefix + "Basic.hpp"));
-		StreamType BasicCpp(Subfolder / (Prefix + "Basic.cpp"));
-		GenerateSDKGenBasicFiles(BasicHpp, BasicCpp);
-	}
-	else
-	{
-		// Generate PropertyFixup.hpp
-		StreamType PropertyFixup(MainFolder / "PropertyFixup.hpp");
-		GeneratePropertyFixupFile(PropertyFixup);
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    const std::string Prefix = GetEffectiveFilePrefix();
+    StreamType BasicHpp(Subfolder / (Prefix + "Basic.hpp"));
+    StreamType BasicCpp(Subfolder / (Prefix + "Basic.cpp"));
+    GenerateSDKGenBasicFiles(BasicHpp, BasicCpp);
+  } else {
+    // Generate PropertyFixup.hpp
+    StreamType PropertyFixup(MainFolder / "PropertyFixup.hpp");
+    GeneratePropertyFixupFile(PropertyFixup);
 
-		// Generate NameCollisions.inl file containing forward declarations for classes in namespaces (potentially requires lock)
-		StreamType NameCollisionsInl(MainFolder / "NameCollisions.inl");
-		GenerateNameCollisionsInl(NameCollisionsInl);
+    // Generate NameCollisions.inl file containing forward declarations for
+    // classes in namespaces (potentially requires lock)
+    StreamType NameCollisionsInl(MainFolder / "NameCollisions.inl");
+    GenerateNameCollisionsInl(NameCollisionsInl);
 
-		// Generate UnrealContainers.hpp
-		StreamType UnrealContainers(MainFolder / "UnrealContainers.hpp");
-		GenerateUnrealContainers(UnrealContainers);
+    // Generate UnrealContainers.hpp
+    StreamType UnrealContainers(MainFolder / "UnrealContainers.hpp");
+    GenerateUnrealContainers(UnrealContainers);
 
-		if constexpr (Settings::Debug::bGenerateAssertionFile)
-		{
-			// Generate Assertions.inl file containing assertions on struct-size, struct-align and member offsets
-			DebugAssertions.open(MainFolder / "Assertions.inl");
-			WriteFileHead(DebugAssertions, nullptr, EFileType::DebugAssertions, "Debug assertions to verify member-offsets and struct-sizes");
+    if constexpr (Settings::Debug::bGenerateAssertionFile) {
+      // Generate Assertions.inl file containing assertions on struct-size,
+      // struct-align and member offsets
+      DebugAssertions.open(MainFolder / "Assertions.inl");
+      WriteFileHead(
+          DebugAssertions, nullptr, EFileType::DebugAssertions,
+          "Debug assertions to verify member-offsets and struct-sizes");
 
-			//GenerateDebugAssertions(DebugAssertions);
-		}
+      // GenerateDebugAssertions(DebugAssertions);
+    }
 
-		// Generate Basic.hpp and Basic.cpp files
-		StreamType BasicHpp(Subfolder / "Basic.hpp");
-		StreamType BasicCpp(Subfolder / "Basic.cpp");
-		GenerateBasicFiles(BasicHpp, BasicCpp, (Settings::Debug::bGenerateAssertionFile ? DebugAssertions : BasicHpp));
-	}
+    // Generate Basic.hpp and Basic.cpp files
+    StreamType BasicHpp(Subfolder / "Basic.hpp");
+    StreamType BasicCpp(Subfolder / "Basic.cpp");
+    GenerateBasicFiles(
+        BasicHpp, BasicCpp,
+        (Settings::Debug::bGenerateAssertionFile ? DebugAssertions : BasicHpp));
+  }
 
+  // Generates all packages and writes them to files
+  for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos()) {
+    if (Package.IsEmpty())
+      continue;
 
-	// Generates all packages and writes them to files
-	for (PackageInfoHandle Package : PackageManager::IterateOverPackageInfos())
-	{
-		if (Package.IsEmpty())
-			continue;
+    const std::string FileName = GetEffectiveFilePrefix() + Package.GetName();
+    const std::u8string U8FileName =
+        reinterpret_cast<const std::u8string &>(FileName);
 
-		const std::string FileName = GetEffectiveFilePrefix() + Package.GetName();
-		const std::u8string U8FileName = reinterpret_cast<const std::u8string&>(FileName);
+    StreamType ClassesFile;
+    StreamType StructsFile;
+    StreamType ParametersFile;
+    StreamType FunctionsFile;
 
-		StreamType ClassesFile;
-		StreamType StructsFile;
-		StreamType ParametersFile;
-		StreamType FunctionsFile;
+    constexpr bool bSDKGen = Settings::CppGenerator::bUseSDKGenFormat;
+    const bool bEmitClasses = bSDKGen || Package.HasClasses();
+    const bool bEmitStructs =
+        bSDKGen || Package.HasStructs() || Package.HasEnums();
+    const bool bEmitParams = bSDKGen || Package.HasParameterStructs();
+    const bool bEmitFuncs = bSDKGen || Package.HasFunctions();
 
-		const bool bHasParamsFile = Settings::CppGenerator::bUseSDKGenFormat
-			? Package.HasFunctions()
-			: Package.HasParameterStructs();
+    /* Create files and handles namespaces and includes */
+    if (bEmitClasses) {
+      ClassesFile = StreamType(Subfolder / (U8FileName + u8"_classes.hpp"));
 
-		/* Create files and handles namespaces and includes */
-		if (Package.HasClasses())
-		{
-			ClassesFile = StreamType(Subfolder / (U8FileName + u8"_classes.hpp"));
+      if (!ClassesFile.is_open())
+        LogError("%s", std::format("Error opening file \"{}\"",
+                                   (FileName + "_classes.hpp"))
+                           .c_str());
 
-			if (!ClassesFile.is_open())
-				LogError("%s", std::format("Error opening file \"{}\"", (FileName + "_classes.hpp")).c_str());
+      WriteFileHead(ClassesFile, Package, EFileType::Classes);
 
-			WriteFileHead(ClassesFile, Package, EFileType::Classes);
+      /* Write enum foward declarations before all of the classes */
+      if (Package.HasClasses())
+        GenerateEnumFwdDeclarations(ClassesFile, Package, true);
+    }
 
-			/* Write enum foward declarations before all of the classes */
-			GenerateEnumFwdDeclarations(ClassesFile, Package, true);
-		}
+    if (bEmitStructs) {
+      StructsFile = StreamType(Subfolder / (U8FileName + u8"_structs.hpp"));
 
-		if (Package.HasStructs() || Package.HasEnums())
-		{
-			StructsFile = StreamType(Subfolder / (U8FileName + u8"_structs.hpp"));
+      if (!StructsFile.is_open())
+        LogError("%s", std::format("Error opening file \"{}\"",
+                                   (FileName + "_structs.hpp"))
+                           .c_str());
 
-			if (!StructsFile.is_open())
-				LogError("%s", std::format("Error opening file \"{}\"", (FileName + "_structs.hpp")).c_str());
+      WriteFileHead(StructsFile, Package, EFileType::Structs);
 
-			WriteFileHead(StructsFile, Package, EFileType::Structs);
+      /* Write enum foward declarations before all of the structs */
+      if (Package.HasStructs() || Package.HasEnums())
+        GenerateEnumFwdDeclarations(StructsFile, Package, false);
+    }
 
-			/* Write enum foward declarations before all of the structs */
-			GenerateEnumFwdDeclarations(StructsFile, Package, false);
-		}
+    if (bEmitParams) {
+      ParametersFile =
+          StreamType(Subfolder / (U8FileName + u8"_parameters.hpp"));
 
-		if (bHasParamsFile)
-		{
-			ParametersFile = StreamType(Subfolder / (U8FileName + u8"_parameters.hpp"));
+      if (!ParametersFile.is_open())
+        LogError("%s", std::format("Error opening file \"{}\"",
+                                   (FileName + "_parameters.hpp"))
+                           .c_str());
 
-			if (!ParametersFile.is_open())
-				LogError("%s", std::format("Error opening file \"{}\"", (FileName + "_parameters.hpp")).c_str());
+      WriteFileHead(ParametersFile, Package, EFileType::Parameters);
+    }
 
-			WriteFileHead(ParametersFile, Package, EFileType::Parameters);
-		}
+    if (bEmitFuncs) {
+      FunctionsFile = StreamType(Subfolder / (U8FileName + u8"_functions.cpp"));
 
-		if (Package.HasFunctions())
-		{
-			FunctionsFile = StreamType(Subfolder / (U8FileName + u8"_functions.cpp"));
+      if (!FunctionsFile.is_open())
+        LogError("%s", std::format("Error opening file \"{}\"",
+                                   (FileName + "_functions.cpp"))
+                           .c_str());
 
-			if (!FunctionsFile.is_open())
-				LogError("%s", std::format("Error opening file \"{}\"", (FileName + "_functions.cpp")).c_str());
+      WriteFileHead(FunctionsFile, Package, EFileType::Functions);
+    }
 
-			WriteFileHead(FunctionsFile, Package, EFileType::Functions);
-		}
+    const int32 PackageIndex = Package.GetIndex();
 
-		const int32 PackageIndex = Package.GetIndex();
+    /*
+     * Generate classes/structs/enums/functions directly into the respective
+     * files
+     *
+     * Note: Some filestreams aren't opened but passed as parameters anyway
+     * because the function demands it, they are not used if they are closed
+     */
+    for (int32 EnumIdx : Package.GetEnums()) {
+      GenerateEnum(ObjectArray::GetByIndex<UEEnum>(EnumIdx), StructsFile);
+    }
 
-		/* 
-		* Generate classes/structs/enums/functions directly into the respective files
-		* 
-		* Note: Some filestreams aren't opened but passed as parameters anyway because the function demands it, they are not used if they are closed
-		*/
-		for (int32 EnumIdx : Package.GetEnums())
-		{
-			GenerateEnum(ObjectArray::GetByIndex<UEEnum>(EnumIdx), StructsFile);
-		}
+    if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+      if (Package.HasEnums() && Package.HasStructs()) {
+        StructsFile << "\n";
+        WriteSDKGenSectionBanner(StructsFile, "Structs");
+      }
+    }
 
-		if (Package.HasStructs())
-		{
-			const DependencyManager& Structs = Package.GetSortedStructs();
+    if (Package.HasStructs()) {
+      const DependencyManager &Structs = Package.GetSortedStructs();
 
-			StreamType& FileForAssertions = Settings::Debug::bGenerateAssertionFile ? DebugAssertions : StructsFile;
+      StreamType &FileForAssertions = Settings::Debug::bGenerateAssertionFile
+                                          ? DebugAssertions
+                                          : StructsFile;
 
-			DependencyManager::OnVisitCallbackType GenerateStructCallback = [&](int32 Index) -> void
-			{
-				GenerateStruct(ObjectArray::GetByIndex<UEStruct>(Index), StructsFile, FunctionsFile, ParametersFile, FileForAssertions, PackageIndex);
-			};
+      DependencyManager::OnVisitCallbackType GenerateStructCallback =
+          [&](int32 Index) -> void {
+        GenerateStruct(ObjectArray::GetByIndex<UEStruct>(Index), StructsFile,
+                       FunctionsFile, ParametersFile, FileForAssertions,
+                       PackageIndex);
+      };
 
-			Structs.VisitAllNodesWithCallback(GenerateStructCallback);
-		}
+      Structs.VisitAllNodesWithCallback(GenerateStructCallback);
+    }
 
-		if (Package.HasClasses())
-		{
-			const DependencyManager& Classes = Package.GetSortedClasses();
+    if (Package.HasClasses()) {
+      const DependencyManager &Classes = Package.GetSortedClasses();
 
-			StreamType& FileForAssertions = Settings::Debug::bGenerateAssertionFile ? DebugAssertions : ClassesFile;
+      StreamType &FileForAssertions = Settings::Debug::bGenerateAssertionFile
+                                          ? DebugAssertions
+                                          : ClassesFile;
 
-			DependencyManager::OnVisitCallbackType GenerateClassCallback = [&](int32 Index) -> void
-			{
-				GenerateStruct(ObjectArray::GetByIndex<UEStruct>(Index), ClassesFile, FunctionsFile, ParametersFile, FileForAssertions, PackageIndex);
-			};
+      DependencyManager::OnVisitCallbackType GenerateClassCallback =
+          [&](int32 Index) -> void {
+        GenerateStruct(ObjectArray::GetByIndex<UEStruct>(Index), ClassesFile,
+                       FunctionsFile, ParametersFile, FileForAssertions,
+                       PackageIndex);
+      };
 
-			Classes.VisitAllNodesWithCallback(GenerateClassCallback);
-		}
+      Classes.VisitAllNodesWithCallback(GenerateClassCallback);
+    }
 
+    /* Closes any namespaces if required */
+    if (bEmitClasses)
+      WriteFileEnd(ClassesFile, EFileType::Classes);
 
-		/* Closes any namespaces if required */
-		if (Package.HasClasses())
-			WriteFileEnd(ClassesFile, EFileType::Classes);
+    if (bEmitStructs)
+      WriteFileEnd(StructsFile, EFileType::Structs);
 
-		if (Package.HasStructs() || Package.HasEnums())
-			WriteFileEnd(StructsFile, EFileType::Structs);
+    if (bEmitParams)
+      WriteFileEnd(ParametersFile, EFileType::Parameters);
 
-		if (bHasParamsFile)
-			WriteFileEnd(ParametersFile, EFileType::Parameters);
+    if (bEmitFuncs)
+      WriteFileEnd(FunctionsFile, EFileType::Functions);
+  }
 
-		if (Package.HasFunctions())
-			WriteFileEnd(FunctionsFile, EFileType::Functions);
-	}
+  if constexpr (!Settings::CppGenerator::bUseSDKGenFormat &&
+                Settings::Debug::bGenerateAssertionFile) {
+    WriteFileEnd(DebugAssertions, EFileType::DebugAssertions);
+  }
 
-	if constexpr (!Settings::CppGenerator::bUseSDKGenFormat && Settings::Debug::bGenerateAssertionFile)
-	{
-		WriteFileEnd(DebugAssertions, EFileType::DebugAssertions);
-	}
-
-	/* PUBG extras: PUBGOffsets.hpp + the SDKGen-style companion files. */
-	DumpPUBGOffsetsHeader(MainFolder);
-	DumpPUBGReportFunctions(MainFolder);
-	DumpSDKGenCompanionFiles(MainFolder);
+  /* PUBG extras: PUBGOffsets.hpp, pubg_offset.h + the SDKGen-style companion files. */
+  DumpPUBGOffsetsHeader(MainFolder);
+  DumpPUBGOffsetNamespaceHeader(MainFolder);
+  DumpPUBGReportFunctions(MainFolder);
+  DumpSDKGenCompanionFiles(MainFolder);
 }
 
-void CppGenerator::InitPredefinedMembers()
-{
-	static auto SortMembers = [](std::vector<PredefinedMember>& Members) -> void
-	{
-		std::sort(Members.begin(), Members.end(), ComparePredefinedMembers);
-	};
+void CppGenerator::InitPredefinedMembers() {
+  static auto SortMembers = [](std::vector<PredefinedMember> &Members) -> void {
+    std::sort(Members.begin(), Members.end(), ComparePredefinedMembers);
+  };
 
-	/* Assumes Members to be sorted */
-	static auto InitStructSize = [](PredefinedStruct& Struct) -> void
-	{
-		if (Struct.Size > 0x0)
-			return;
+  /* Assumes Members to be sorted */
+  static auto InitStructSize = [](PredefinedStruct &Struct) -> void {
+    if (Struct.Size > 0x0)
+      return;
 
-		if (Struct.Properties.empty() && Struct.Super)
-			Struct.Size = Struct.Super->Size;
+    if (Struct.Properties.empty() && Struct.Super)
+      Struct.Size = Struct.Super->Size;
 
-		const PredefinedMember& LastMember = Struct.Properties[Struct.Properties.size() - 1];
-		Struct.Size = LastMember.Offset + LastMember.Size;
-	};
+    const PredefinedMember &LastMember =
+        Struct.Properties[Struct.Properties.size() - 1];
+    Struct.Size = LastMember.Offset + LastMember.Size;
+  };
 
+  if (Off::InSDK::ULevel::Actors != -1) {
+    UEClass Level = ObjectArray::FindClassFast("Level");
 
-	if (Off::InSDK::ULevel::Actors != -1)
-	{
-		UEClass Level = ObjectArray::FindClassFast("Level");
+    if (Level == nullptr)
+      Level = ObjectArray::FindClassFast("level");
 
-		if (Level == nullptr)
-			Level = ObjectArray::FindClassFast("level");
+    PredefinedElements &ULevelPredefs = PredefinedMembers[Level.GetIndex()];
+    ULevelPredefs.Members = {
+        PredefinedMember{.Comment = "THIS IS THE ARRAY YOU'RE LOOKING FOR! "
+                                    "[NOT AUTO-GENERATED PROPERTY]",
+                         .Type = "class TArray<class AActor*>",
+                         .Name = "Actors",
+                         .Offset = Off::InSDK::ULevel::Actors,
+                         .Size = sizeof(TArray<int>),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(TArray<int>),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
+  }
 
-		PredefinedElements& ULevelPredefs = PredefinedMembers[Level.GetIndex()];
-		ULevelPredefs.Members =
-		{
-			PredefinedMember {
-				.Comment = "THIS IS THE ARRAY YOU'RE LOOKING FOR! [NOT AUTO-GENERATED PROPERTY]",
-				.Type = "class TArray<class AActor*>", .Name = "Actors", .Offset = Off::InSDK::ULevel::Actors, .Size = sizeof(TArray<int>), .ArrayDim = 0x1, .Alignment = alignof(TArray<int>),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
-	}
+  UEClass DataTable = ObjectArray::FindClassFast("DataTable");
 
-	UEClass DataTable = ObjectArray::FindClassFast("DataTable");
+  PredefinedElements &UDataTablePredefs =
+      PredefinedMembers[DataTable.GetIndex()];
+  UDataTablePredefs.Members = {
+      PredefinedMember{.Comment = "So, here's a RowMap. Good luck with it.",
+                       .Type = "TMap<class FName, uint8*>",
+                       .Name = "RowMap",
+                       .Offset = Off::InSDK::UDataTable::RowMap,
+                       .Size = sizeof(TMap<int, int>),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(TMap<int, int>),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	PredefinedElements& UDataTablePredefs = PredefinedMembers[DataTable.GetIndex()];
-	UDataTablePredefs.Members =
-	{
-		PredefinedMember {
-			.Comment = "So, here's a RowMap. Good luck with it.",
-			.Type = "TMap<class FName, uint8*>", .Name = "RowMap", .Offset = Off::InSDK::UDataTable::RowMap, .Size = sizeof(TMap<int, int>), .ArrayDim = 0x1, .Alignment = alignof(TMap<int, int>),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  PredefinedElements &UObjectPredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("Object").GetIndex()];
+  UObjectPredefs.Members = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = Settings::CppGenerator::bUseSDKGenFormat
+                                   ? "static FUObjectArray*"
+                                   : "inline class TUObjectArrayWrapper",
+                       .Name = Settings::CppGenerator::bUseSDKGenFormat
+                                   ? "GUObjectArray"
+                                   : "GObjects",
+                       .Offset = 0x0,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = true,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "void*",
+                       .Name = "VTable",
+                       .Offset = Off::UObject::Vft,
+                       .Size = sizeof(void **),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void **),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "EObjectFlags",
+                       .Name = "Flags",
+                       .Offset = Off::UObject::Flags,
+                       .Size = sizeof(EObjectFlags),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(EObjectFlags),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "Index",
+                       .Offset = Off::UObject::Index,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UClass*",
+                       .Name = "Class",
+                       .Offset = Off::UObject::Class,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class FName",
+                       .Name = "Name",
+                       .Offset = Off::UObject::Name,
+                       .Size = Off::InSDK::Name::FNameSize,
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UObject*",
+                       .Name = "Outer",
+                       .Offset = Off::UObject::Outer,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	PredefinedElements& UObjectPredefs = PredefinedMembers[ObjectArray::FindClassFast("Object").GetIndex()];
-	UObjectPredefs.Members = 
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = Settings::CppGenerator::bUseSDKGenFormat ? "static FUObjectArray*" : "inline class TUObjectArrayWrapper",
-			.Name = Settings::CppGenerator::bUseSDKGenFormat ? "GUObjectArray" : "GObjects",
-			.Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "void*", .Name = "VTable", .Offset = Off::UObject::Vft, .Size = sizeof(void**), .ArrayDim = 0x1, .Alignment = alignof(void**),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "EObjectFlags", .Name = "Flags", .Offset = Off::UObject::Flags, .Size = sizeof(EObjectFlags), .ArrayDim = 0x1, .Alignment = alignof(EObjectFlags),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "Index", .Offset = Off::UObject::Index, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UClass*", .Name = "Class", .Offset = Off::UObject::Class, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class FName", .Name = "Name", .Offset = Off::UObject::Name, .Size = Off::InSDK::Name::FNameSize, .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UObject*", .Name = "Outer", .Offset = Off::UObject::Outer, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  const UEClass UField = ObjectArray::FindClassFast("Field");
+  PredefinedElements &UFieldPredefs = PredefinedMembers[UField.GetIndex()];
 
-	const UEClass UField = ObjectArray::FindClassFast("Field");
-	PredefinedElements& UFieldPredefs = PredefinedMembers[UField.GetIndex()];
+  // Starting from UE5.7 UField::Next is reflected and doesn't need to be added
+  // manually anymore
+  if (!UField.FindMember("Next", EClassCastFlags::ObjectProperty)) {
+    UFieldPredefs.Members.insert(
+        UFieldPredefs.Members.begin(),
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class UField*",
+                         .Name = "Next",
+                         .Offset = Off::UField::Next,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF});
+  }
 
-	// Starting from UE5.7 UField::Next is reflected and doesn't need to be added manually anymore
-	if (!UField.FindMember("Next", EClassCastFlags::ObjectProperty))
-	{
-		UFieldPredefs.Members.insert(UFieldPredefs.Members.begin(),
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class UField*", .Name = "Next", .Offset = Off::UField::Next, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			});
-	}
+  PredefinedElements &UEnumPredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("Enum").GetIndex()];
+  UEnumPredefs.Members = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class TArray<class TPair<class FName, int64>>",
+                       .Name = "Names",
+                       .Offset = Off::UEnum::Names,
+                       .Size = sizeof(TArray<int>),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(TArray<int>),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	PredefinedElements& UEnumPredefs = PredefinedMembers[ObjectArray::FindClassFast("Enum").GetIndex()];
-	UEnumPredefs.Members =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class TArray<class TPair<class FName, int64>>", .Name = "Names", .Offset = Off::UEnum::Names, .Size = sizeof(TArray<int>), .ArrayDim = 0x1, .Alignment = alignof(TArray<int>),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  UEClass UStruct = ObjectArray::FindClassFast("Struct");
 
-	UEClass UStruct = ObjectArray::FindClassFast("Struct");
+  if (UStruct == nullptr)
+    UStruct = ObjectArray::FindClassFast("struct");
 
-	if (UStruct == nullptr)
-		UStruct = ObjectArray::FindClassFast("struct");
+  PredefinedElements &UStructPredefs = PredefinedMembers[UStruct.GetIndex()];
+  UStructPredefs.Members = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int16",
+                       .Name = "MinAlignment",
+                       .Offset = Off::UStruct::MinAlignment,
+                       .Size = sizeof(int16),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int16),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "Size",
+                       .Offset = Off::UStruct::Size,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	PredefinedElements& UStructPredefs = PredefinedMembers[UStruct.GetIndex()];
-	UStructPredefs.Members =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int16", .Name = "MinAlignment", .Offset = Off::UStruct::MinAlignment, .Size = sizeof(int16), .ArrayDim = 0x1, .Alignment = alignof(int16),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "Size", .Offset = Off::UStruct::Size, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  // Starting from UE5.7 UStruct::SuperStruct is reflected and doesn't need to
+  // be added manually anymore
+  if (!UStruct.FindMember("SuperStruct", EClassCastFlags::ObjectProperty)) {
+    UStructPredefs.Members.insert(
+        UStructPredefs.Members.begin(),
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class UStruct*",
+                         .Name = "SuperStruct",
+                         .Offset = Off::UStruct::SuperStruct,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF});
+  }
+  // Starting from UE5.7 UStruct::Children is reflected and doesn't need to be
+  // added manually anymore
+  if (!UStruct.FindMember("Children", EClassCastFlags::ObjectProperty)) {
+    UStructPredefs.Members.insert(
+        UStructPredefs.Members.begin(),
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class UField*",
+                         .Name = "Children",
+                         .Offset = Off::UStruct::Children,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF});
+  }
 
-	// Starting from UE5.7 UStruct::SuperStruct is reflected and doesn't need to be added manually anymore
-	if (!UStruct.FindMember("SuperStruct", EClassCastFlags::ObjectProperty))
-	{
-		UStructPredefs.Members.insert(UStructPredefs.Members.begin(),
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class UStruct*", .Name = "SuperStruct", .Offset = Off::UStruct::SuperStruct, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			});
-	}
-	// Starting from UE5.7 UStruct::Children is reflected and doesn't need to be added manually anymore
-	if (!UStruct.FindMember("Children", EClassCastFlags::ObjectProperty))
-	{
-		UStructPredefs.Members.insert(UStructPredefs.Members.begin(),
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class UField*", .Name = "Children", .Offset = Off::UStruct::Children, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			});
-	}
+  if (Settings::Internal::bUseFProperty) {
+    UStructPredefs.Members.push_back({.Comment = "NOT AUTO-GENERATED PROPERTY",
+                                      .Type = "class FField*",
+                                      .Name = "ChildProperties",
+                                      .Offset = Off::UStruct::ChildProperties,
+                                      .Size = sizeof(void *),
+                                      .ArrayDim = 0x1,
+                                      .Alignment = alignof(void *),
+                                      .bIsStatic = false,
+                                      .bIsZeroSizeMember = false,
+                                      .bIsBitField = false,
+                                      .BitIndex = 0xFF});
+  }
 
-	if (Settings::Internal::bUseFProperty)
-	{
-		UStructPredefs.Members.push_back({
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class FField*", .Name = "ChildProperties", .Offset = Off::UStruct::ChildProperties, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		});
-	}
+  if (Off::UStruct::StructBaseChain != -1) {
+    UStructPredefs.Members.push_back(
+        {.Comment = "NOT AUTO-GENERATED PROPERTY",
+         .Type = "struct FStructBaseChain",
+         .Name = "BaseChain",
+         .Offset = Off::UStruct::StructBaseChain,
+         .Size = sizeof(void *) + sizeof(int32) + sizeof(uint32) /* PAD */,
+         .ArrayDim = 0x1,
+         .Alignment = alignof(void *),
+         .bIsStatic = false,
+         .bIsZeroSizeMember = false,
+         .bIsBitField = false,
+         .BitIndex = 0xFF});
+  }
 
-	if (Off::UStruct::StructBaseChain != -1)
-	{
-		UStructPredefs.Members.push_back({
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "struct FStructBaseChain", .Name = "BaseChain", .Offset = Off::UStruct::StructBaseChain, .Size = sizeof(void*) + sizeof(int32) + sizeof(uint32) /* PAD */, .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		});
-	}
+  PredefinedElements &UFunctionPredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("Function").GetIndex()];
+  UFunctionPredefs.Members = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "using FNativeFuncPtr = void (*)(void* Context, "
+                               "void* TheStack, void* Result)",
+                       .Name = "",
+                       .Offset = 0x0,
+                       .Size = 0x00,
+                       .ArrayDim = 0x1,
+                       .Alignment = 0x0,
+                       .bIsStatic = true,
+                       .bIsZeroSizeMember = true,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint32",
+                       .Name = "FunctionFlags",
+                       .Offset = Off::UFunction::FunctionFlags,
+                       .Size = sizeof(EFunctionFlags),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(EFunctionFlags),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "FNativeFuncPtr",
+                       .Name = "ExecFunction",
+                       .Offset = Off::UFunction::ExecFunction,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	PredefinedElements& UFunctionPredefs = PredefinedMembers[ObjectArray::FindClassFast("Function").GetIndex()];
-	UFunctionPredefs.Members =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "using FNativeFuncPtr = void (*)(void* Context, void* TheStack, void* Result)", .Name = "", .Offset = 0x0, .Size = 0x00, .ArrayDim = 0x1, .Alignment = 0x0,
-			.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint32", .Name = "FunctionFlags", .Offset = Off::UFunction::FunctionFlags, .Size = sizeof(EFunctionFlags), .ArrayDim = 0x1, .Alignment = alignof(EFunctionFlags),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "FNativeFuncPtr", .Name = "ExecFunction", .Offset = Off::UFunction::ExecFunction, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  const UEClass UClass = ObjectArray::FindClassFast("Class");
+  PredefinedElements &UClassPredefs = PredefinedMembers[UClass.GetIndex()];
+  UClassPredefs.Members = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "EClassCastFlags",
+                       .Name = "CastFlags",
+                       .Offset = Off::UClass::CastFlags,
+                       .Size = sizeof(EClassCastFlags),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(EClassCastFlags),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	const UEClass UClass = ObjectArray::FindClassFast("Class");
-	PredefinedElements& UClassPredefs = PredefinedMembers[UClass.GetIndex()];
-	UClassPredefs.Members =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "EClassCastFlags", .Name = "CastFlags", .Offset = Off::UClass::CastFlags, .Size = sizeof(EClassCastFlags), .ArrayDim = 0x1, .Alignment = alignof(EClassCastFlags),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  // Starting from UE5.7 UClass::ClassDefaultObject is reflected and doesn't
+  // need to be added manually anymore
+  if (!UClass.FindMember("ClassDefaultObject",
+                         EClassCastFlags::ObjectProperty)) {
+    UClassPredefs.Members.insert(
+        UClassPredefs.Members.begin(),
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class UObject*",
+                         .Name = "ClassDefaultObject",
+                         .Offset = Off::UClass::ClassDefaultObject,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF});
+  }
 
-	// Starting from UE5.7 UClass::ClassDefaultObject is reflected and doesn't need to be added manually anymore
-	if (!UClass.FindMember("ClassDefaultObject", EClassCastFlags::ObjectProperty))
-	{
-		UClassPredefs.Members.insert(UClassPredefs.Members.begin(),
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class UObject*", .Name = "ClassDefaultObject", .Offset = Off::UClass::ClassDefaultObject, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			});
-	}
+  std::string PropertyTypePtr = Settings::Internal::bUseFProperty
+                                    ? "class FProperty*"
+                                    : "class UProperty*";
 
-	std::string PropertyTypePtr = Settings::Internal::bUseFProperty ? "class FProperty*" : "class UProperty*";
+  std::vector<PredefinedMember> PropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "ArrayDim",
+                       .Offset = Off::Property::ArrayDim,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "ElementSize",
+                       .Offset = Off::Property::ElementSize,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint64",
+                       .Name = "PropertyFlags",
+                       .Offset = Off::Property::PropertyFlags,
+                       .Size = sizeof(uint64),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint64),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "Offset",
+                       .Offset = Off::Property::Offset_Internal,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> PropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "ArrayDim", .Offset = Off::Property::ArrayDim, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "ElementSize", .Offset = Off::Property::ElementSize, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false,  .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint64", .Name = "PropertyFlags", .Offset = Off::Property::PropertyFlags, .Size = sizeof(uint64), .ArrayDim = 0x1, .Alignment = alignof(uint64),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "Offset", .Offset = Off::Property::Offset_Internal, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> BytePropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UEnum*",
+                       .Name = "Enum",
+                       .Offset = Off::ByteProperty::Enum,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> BytePropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UEnum*", .Name = "Enum", .Offset = Off::ByteProperty::Enum, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> BoolPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint8",
+                       .Name = "FieldSize",
+                       .Offset = Off::BoolProperty::Base,
+                       .Size = sizeof(uint8),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint8),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint8",
+                       .Name = "ByteOffset",
+                       .Offset = Off::BoolProperty::Base + 0x1,
+                       .Size = sizeof(uint8),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint8),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint8",
+                       .Name = "ByteMask",
+                       .Offset = Off::BoolProperty::Base + 0x2,
+                       .Size = sizeof(uint8),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint8),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint8",
+                       .Name = "FieldMask",
+                       .Offset = Off::BoolProperty::Base + 0x3,
+                       .Size = sizeof(uint8),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint8),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> BoolPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint8", .Name = "FieldSize", .Offset = Off::BoolProperty::Base, .Size = sizeof(uint8), .ArrayDim = 0x1, .Alignment = alignof(uint8),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint8", .Name = "ByteOffset", .Offset = Off::BoolProperty::Base + 0x1, .Size = sizeof(uint8), .ArrayDim = 0x1, .Alignment = alignof(uint8),
-			.bIsStatic = false, .bIsZeroSizeMember = false,  .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint8", .Name = "ByteMask", .Offset = Off::BoolProperty::Base + 0x2, .Size = sizeof(uint8), .ArrayDim = 0x1, .Alignment = alignof(uint8),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint8", .Name = "FieldMask", .Offset = Off::BoolProperty::Base + 0x3, .Size = sizeof(uint8), .ArrayDim = 0x1, .Alignment = alignof(uint8),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> ObjectPropertyBaseMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UClass*",
+                       .Name = "PropertyClass",
+                       .Offset = Off::ObjectProperty::PropertyClass,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> ObjectPropertyBaseMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UClass*", .Name = "PropertyClass", .Offset = Off::ObjectProperty::PropertyClass, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> ClassPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UClass*",
+                       .Name = "MetaClass",
+                       .Offset = Off::ClassProperty::MetaClass,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> ClassPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UClass*", .Name = "MetaClass", .Offset = Off::ClassProperty::MetaClass, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> StructPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UStruct*",
+                       .Name = "Struct",
+                       .Offset = Off::StructProperty::Struct,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> StructPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UStruct*", .Name = "Struct", .Offset = Off::StructProperty::Struct, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> ArrayPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = PropertyTypePtr,
+                       .Name = "InnerProperty",
+                       .Offset = Off::ArrayProperty::Inner,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> ArrayPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = PropertyTypePtr, .Name = "InnerProperty", .Offset = Off::ArrayProperty::Inner, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> DelegatePropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UFunction*",
+                       .Name = "SignatureFunction",
+                       .Offset = Off::DelegateProperty::SignatureFunction,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> DelegatePropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UFunction*", .Name = "SignatureFunction", .Offset = Off::DelegateProperty::SignatureFunction, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> MapPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = PropertyTypePtr,
+                       .Name = "KeyProperty",
+                       .Offset = Off::MapProperty::Base,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = PropertyTypePtr,
+                       .Name = "ValueProperty",
+                       .Offset = Off::MapProperty::Base + (int)sizeof(void *),
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> MapPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = PropertyTypePtr, .Name = "KeyProperty", .Offset = Off::MapProperty::Base, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = PropertyTypePtr, .Name = "ValueProperty", .Offset = Off::MapProperty::Base + (int)sizeof(void*), .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> SetPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = PropertyTypePtr,
+                       .Name = "ElementProperty",
+                       .Offset = Off::SetProperty::ElementProp,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> SetPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = PropertyTypePtr, .Name = "ElementProperty", .Offset = Off::SetProperty::ElementProp, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> EnumPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = PropertyTypePtr,
+                       .Name = "UnderlayingProperty",
+                       .Offset = Off::EnumProperty::Base,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UEnum*",
+                       .Name = "Enum",
+                       .Offset = Off::EnumProperty::Base + (int)sizeof(void *),
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> EnumPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = PropertyTypePtr, .Name = "UnderlayingProperty", .Offset = Off::EnumProperty::Base, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UEnum*", .Name = "Enum", .Offset = Off::EnumProperty::Base + (int)sizeof(void*), .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> FieldPathPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class FFieldClass*",
+                       .Name = "FieldClass",
+                       .Offset = Off::FieldPathProperty::FieldClass,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> FieldPathPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class FFieldClass*", .Name = "FieldClass", .Offset = Off::FieldPathProperty::FieldClass, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  std::vector<PredefinedMember> OptionalPropertyMembers = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = PropertyTypePtr,
+                       .Name = "ValueProperty",
+                       .Offset = Off::OptionalProperty::ValueProperty,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	std::vector<PredefinedMember> OptionalPropertyMembers =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = PropertyTypePtr, .Name = "ValueProperty", .Offset = Off::OptionalProperty::ValueProperty, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  SortMembers(UObjectPredefs.Members);
+  SortMembers(UFieldPredefs.Members);
+  SortMembers(UEnumPredefs.Members);
+  SortMembers(UStructPredefs.Members);
+  SortMembers(UFunctionPredefs.Members);
+  SortMembers(UClassPredefs.Members);
 
-	SortMembers(UObjectPredefs.Members);
-	SortMembers(UFieldPredefs.Members);
-	SortMembers(UEnumPredefs.Members);
-	SortMembers(UStructPredefs.Members);
-	SortMembers(UFunctionPredefs.Members);
-	SortMembers(UClassPredefs.Members);
+  SortMembers(PropertyMembers);
+  SortMembers(BytePropertyMembers);
+  SortMembers(BoolPropertyMembers);
+  SortMembers(ObjectPropertyBaseMembers);
+  SortMembers(ClassPropertyMembers);
+  SortMembers(StructPropertyMembers);
+  SortMembers(ArrayPropertyMembers);
+  SortMembers(DelegatePropertyMembers);
+  SortMembers(MapPropertyMembers);
+  SortMembers(SetPropertyMembers);
+  SortMembers(FieldPathPropertyMembers);
+  SortMembers(OptionalPropertyMembers);
 
-	SortMembers(PropertyMembers);
-	SortMembers(BytePropertyMembers);
-	SortMembers(BoolPropertyMembers);
-	SortMembers(ObjectPropertyBaseMembers);
-	SortMembers(ClassPropertyMembers);
-	SortMembers(StructPropertyMembers);
-	SortMembers(ArrayPropertyMembers);
-	SortMembers(DelegatePropertyMembers);
-	SortMembers(MapPropertyMembers);
-	SortMembers(SetPropertyMembers);
-	SortMembers(FieldPathPropertyMembers);
-	SortMembers(OptionalPropertyMembers);
+  if (!Settings::Internal::bUseFProperty) {
+    auto AssignValueIfObjectIsFound =
+        [](const std::string &ClassName,
+           std::vector<PredefinedMember> &&Members) -> void {
+      if (UEClass Class = ObjectArray::FindClassFast(ClassName))
+        PredefinedMembers[Class.GetIndex()].Members = std::move(Members);
+    };
 
-	if (!Settings::Internal::bUseFProperty)
-	{
-		auto AssignValueIfObjectIsFound = [](const std::string& ClassName, std::vector<PredefinedMember>&& Members) -> void
-		{
-			if (UEClass Class = ObjectArray::FindClassFast(ClassName))
-				PredefinedMembers[Class.GetIndex()].Members = std::move(Members);
-		};
+    AssignValueIfObjectIsFound("Property", std::move(PropertyMembers));
+    AssignValueIfObjectIsFound("ByteProperty", std::move(BytePropertyMembers));
+    AssignValueIfObjectIsFound("BoolProperty", std::move(BoolPropertyMembers));
+    AssignValueIfObjectIsFound("ObjectPropertyBase",
+                               std::move(ObjectPropertyBaseMembers));
+    AssignValueIfObjectIsFound("ClassProperty",
+                               std::move(ClassPropertyMembers));
+    AssignValueIfObjectIsFound("StructProperty",
+                               std::move(StructPropertyMembers));
+    AssignValueIfObjectIsFound("DelegateProperty",
+                               std::move(DelegatePropertyMembers));
+    AssignValueIfObjectIsFound("ArrayProperty",
+                               std::move(ArrayPropertyMembers));
+    AssignValueIfObjectIsFound("MapProperty", std::move(MapPropertyMembers));
+    AssignValueIfObjectIsFound("SetProperty", std::move(SetPropertyMembers));
+    AssignValueIfObjectIsFound("EnumProperty", std::move(EnumPropertyMembers));
 
-		AssignValueIfObjectIsFound("Property", std::move(PropertyMembers));
-		AssignValueIfObjectIsFound("ByteProperty", std::move(BytePropertyMembers));
-		AssignValueIfObjectIsFound("BoolProperty", std::move(BoolPropertyMembers));
-		AssignValueIfObjectIsFound("ObjectPropertyBase", std::move(ObjectPropertyBaseMembers));
-		AssignValueIfObjectIsFound("ClassProperty", std::move(ClassPropertyMembers));
-		AssignValueIfObjectIsFound("StructProperty", std::move(StructPropertyMembers));
-		AssignValueIfObjectIsFound("DelegateProperty", std::move(DelegatePropertyMembers));
-		AssignValueIfObjectIsFound("ArrayProperty", std::move(ArrayPropertyMembers));
-		AssignValueIfObjectIsFound("MapProperty", std::move(MapPropertyMembers));
-		AssignValueIfObjectIsFound("SetProperty", std::move(SetPropertyMembers));
-		AssignValueIfObjectIsFound("EnumProperty", std::move(EnumPropertyMembers));
+    // FieldPathProperty and OptionalProperty don't exist in UE versions which
+    // are using UProperty
+    return;
+  } else {
+    /* Reserving enough space is required because otherwise the vector could
+     * reallocate and invalidate some structs' 'Super' pointer */
+    PredefinedStructs.reserve(0x20);
 
-		// FieldPathProperty and OptionalProperty don't exist in UE versions which are using UProperty
-		return;
-	}
-	else
-	{
-		/* Reserving enough space is required because otherwise the vector could reallocate and invalidate some structs' 'Super' pointer */
-		PredefinedStructs.reserve(0x20);
+    PredefinedStruct &FFieldClass = PredefinedStructs.emplace_back(
+        PredefinedStruct{.UniqueName = "FFieldClass",
+                         .Size = 0x0,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = false,
+                         .bIsClass = true,
+                         .Super = nullptr});
+    PredefinedStruct &FFieldVariant = PredefinedStructs.emplace_back(
+        PredefinedStruct{.UniqueName = "FFieldVariant",
+                         .Size = 0x0,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = false,
+                         .bIsClass = true,
+                         .Super = nullptr});
 
-		PredefinedStruct& FFieldClass = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FFieldClass", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .Super = nullptr
-		});
-		PredefinedStruct& FFieldVariant = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FFieldVariant", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .Super = nullptr
-		});
+    PredefinedStruct &FField = PredefinedStructs.emplace_back(
+        PredefinedStruct{.UniqueName = "FField",
+                         .Size = 0x0,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = false,
+                         .bIsClass = true,
+                         .Super = nullptr});
 
-		PredefinedStruct& FField = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FField", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .Super = nullptr
-		});
+    PredefinedStruct &FProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FProperty",
+            .Size = Off::InSDK::Properties::PropertySize,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = false,
+            .bIsClass = true,
+            .Super = &FField /* FField */
+        });
+    PredefinedStruct &FByteProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FByteProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FBoolProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FBoolProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FObjectPropertyBase =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FObjectPropertyBase",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = false,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FClassProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FClassProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FObjectPropertyBase /* FObjectPropertyBase */
+        });
+    PredefinedStruct &FStructProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FStructProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FArrayProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FArrayProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FDelegateProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FDelegateProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FMapProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FMapProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FSetProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FSetProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FEnumProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FEnumProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FFieldPathProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FFieldPathProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
+    PredefinedStruct &FOptionalProperty =
+        PredefinedStructs.emplace_back(PredefinedStruct{
+            .UniqueName = "FOptionalProperty",
+            .Size = 0x0,
+            .Alignment = alignof(void *),
+            .bUseExplictAlignment = false,
+            .bIsFinal = true,
+            .bIsClass = true,
+            .Super = &FProperty /* FProperty */
+        });
 
-		PredefinedStruct& FProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FProperty", .Size = Off::InSDK::Properties::PropertySize, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .Super = &FField  /* FField */
-		});
-		PredefinedStruct& FByteProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FByteProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FBoolProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FBoolProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FObjectPropertyBase = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FObjectPropertyBase", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FClassProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FClassProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FObjectPropertyBase  /* FObjectPropertyBase */
-		});
-		PredefinedStruct& FStructProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FStructProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FArrayProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FArrayProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FDelegateProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FDelegateProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FMapProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FMapProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FSetProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FSetProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FEnumProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FEnumProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FFieldPathProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FFieldPathProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
-		PredefinedStruct& FOptionalProperty = PredefinedStructs.emplace_back(PredefinedStruct{
-			.UniqueName = "FOptionalProperty", .Size = 0x0, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .Super = &FProperty  /* FProperty */
-		});
+    FFieldClass.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "FName",
+                         .Name = "Name",
+                         .Offset = Off::FFieldClass::Name,
+                         .Size = Off::InSDK::Name::FNameSize,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint64",
+                         .Name = "Id",
+                         .Offset = Off::FFieldClass::Id,
+                         .Size = sizeof(uint64),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint64),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint64",
+                         .Name = "CastFlags",
+                         .Offset = Off::FFieldClass::CastFlags,
+                         .Size = sizeof(uint64),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint64),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "EClassFlags",
+                         .Name = "ClassFlags",
+                         .Offset = Off::FFieldClass::ClassFlags,
+                         .Size = sizeof(EClassFlags),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(EClassFlags),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class FFieldClass*",
+                         .Name = "SuperClass",
+                         .Offset = Off::FFieldClass::SuperClass,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		FFieldClass.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "FName", .Name = "Name", .Offset = Off::FFieldClass::Name, .Size = Off::InSDK::Name::FNameSize, .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint64", .Name = "Id", .Offset = Off::FFieldClass::Id, .Size = sizeof(uint64), .ArrayDim = 0x1, .Alignment = alignof(uint64),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint64", .Name = "CastFlags", .Offset = Off::FFieldClass::CastFlags, .Size = sizeof(uint64), .ArrayDim = 0x1, .Alignment = alignof(uint64),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "EClassFlags", .Name = "ClassFlags", .Offset = Off::FFieldClass::ClassFlags, .Size = sizeof(EClassFlags), .ArrayDim = 0x1, .Alignment = alignof(EClassFlags),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class FFieldClass*", .Name = "SuperClass", .Offset = Off::FFieldClass::SuperClass, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+    const int32 FFieldVariantSize =
+        Settings::Internal::bUseMaskForFieldOwner ? 0x8 : 0x10;
+    const int32 IdentifierOffset =
+        Settings::Internal::bUseMaskForFieldOwner ? 0x0 : 0x8;
+    std::string UObjectIdentifierType =
+        (Settings::Internal::bUseMaskForFieldOwner ? "constexpr uint64"
+                                                   : "bool");
+    std::string UObjectIdentifierName =
+        (Settings::Internal::bUseMaskForFieldOwner ? "UObjectMask = 0x1"
+                                                   : "bIsUObject");
 
+    FFieldVariant.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "using ContainerType = union { class FField* "
+                                 "Field; class UObject* Object; }",
+                         .Name = "",
+                         .Offset = 0x0,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "ContainerType",
+                         .Name = "Container",
+                         .Offset = 0x0,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = UObjectIdentifierType,
+                         .Name = UObjectIdentifierName,
+                         .Offset = IdentifierOffset,
+                         .Size = 0x01,
+                         .ArrayDim = 0x1,
+                         .Alignment = 0x8,
+                         .bIsStatic = Settings::Internal::bUseMaskForFieldOwner,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		const int32 FFieldVariantSize = Settings::Internal::bUseMaskForFieldOwner ? 0x8 : 0x10;
-		const int32 IdentifierOffset = Settings::Internal::bUseMaskForFieldOwner ? 0x0 : 0x8;
-		std::string UObjectIdentifierType = (Settings::Internal::bUseMaskForFieldOwner ? "constexpr uint64" : "bool");
-		std::string UObjectIdentifierName = (Settings::Internal::bUseMaskForFieldOwner ? "UObjectMask = 0x1" : "bIsUObject");
+    FField.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "void*",
+                         .Name = "VTable",
+                         .Offset = Off::FField::Vft,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class FFieldClass*",
+                         .Name = "ClassPrivate",
+                         .Offset = Off::FField::Class,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "FFieldVariant",
+                         .Name = "Owner",
+                         .Offset = Off::FField::Owner,
+                         .Size = FFieldVariantSize,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class FField*",
+                         .Name = "Next",
+                         .Offset = Off::FField::Next,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "FName",
+                         .Name = "Name",
+                         .Offset = Off::FField::Name,
+                         .Size = Off::InSDK::Name::FNameSize,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "ObjFlags",
+                         .Offset = Off::FField::Flags,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		FFieldVariant.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "using ContainerType = union { class FField* Field; class UObject* Object; }", .Name = "", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "ContainerType", .Name = "Container", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = UObjectIdentifierType, .Name = UObjectIdentifierName, .Offset = IdentifierOffset, .Size = 0x01, .ArrayDim = 0x1, .Alignment = 0x8,
-				.bIsStatic = Settings::Internal::bUseMaskForFieldOwner, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+    SortMembers(FFieldClass.Properties);
+    SortMembers(FFieldVariant.Properties);
 
+    SortMembers(FField.Properties);
 
-		FField.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "void*", .Name = "VTable", .Offset = Off::FField::Vft, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class FFieldClass*", .Name = "ClassPrivate", .Offset = Off::FField::Class, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "FFieldVariant", .Name = "Owner", .Offset = Off::FField::Owner, .Size = FFieldVariantSize, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class FField*", .Name = "Next", .Offset = Off::FField::Next, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "FName", .Name = "Name", .Offset = Off::FField::Name, .Size = Off::InSDK::Name::FNameSize, .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "ObjFlags", .Offset = Off::FField::Flags, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+    FProperty.Properties = PropertyMembers;
+    FByteProperty.Properties = BytePropertyMembers;
+    FBoolProperty.Properties = BoolPropertyMembers;
+    FObjectPropertyBase.Properties = ObjectPropertyBaseMembers;
+    FClassProperty.Properties = ClassPropertyMembers;
+    FStructProperty.Properties = StructPropertyMembers;
+    FArrayProperty.Properties = ArrayPropertyMembers;
+    FDelegateProperty.Properties = DelegatePropertyMembers;
+    FMapProperty.Properties = MapPropertyMembers;
+    FSetProperty.Properties = SetPropertyMembers;
+    FEnumProperty.Properties = EnumPropertyMembers;
+    FFieldPathProperty.Properties = FieldPathPropertyMembers;
+    FOptionalProperty.Properties = OptionalPropertyMembers;
 
-		SortMembers(FFieldClass.Properties);
-		SortMembers(FFieldVariant.Properties);
+    /* Init PredefindedStruct::Size **after** sorting the members */
+    InitStructSize(FFieldClass);
+    InitStructSize(FFieldVariant);
 
-		SortMembers(FField.Properties);
+    InitStructSize(FField);
 
-		FProperty.Properties = PropertyMembers;
-		FByteProperty.Properties = BytePropertyMembers;
-		FBoolProperty.Properties = BoolPropertyMembers;
-		FObjectPropertyBase.Properties = ObjectPropertyBaseMembers;
-		FClassProperty.Properties = ClassPropertyMembers;
-		FStructProperty.Properties = StructPropertyMembers;
-		FArrayProperty.Properties = ArrayPropertyMembers;
-		FDelegateProperty.Properties = DelegatePropertyMembers;
-		FMapProperty.Properties = MapPropertyMembers;
-		FSetProperty.Properties = SetPropertyMembers;
-		FEnumProperty.Properties = EnumPropertyMembers;
-		FFieldPathProperty.Properties = FieldPathPropertyMembers;
-		FOptionalProperty.Properties = OptionalPropertyMembers;
-
-		/* Init PredefindedStruct::Size **after** sorting the members */
-		InitStructSize(FFieldClass);
-		InitStructSize(FFieldVariant);
-
-		InitStructSize(FField);
-
-		InitStructSize(FProperty);
-		InitStructSize(FByteProperty);
-		InitStructSize(FBoolProperty);
-		InitStructSize(FObjectPropertyBase);
-		InitStructSize(FClassProperty);
-		InitStructSize(FStructProperty);
-		InitStructSize(FArrayProperty);
-		InitStructSize(FDelegateProperty);
-		InitStructSize(FMapProperty);
-		InitStructSize(FSetProperty);
-		InitStructSize(FEnumProperty);
-		InitStructSize(FFieldPathProperty);
-		InitStructSize(FOptionalProperty);
-	}
+    InitStructSize(FProperty);
+    InitStructSize(FByteProperty);
+    InitStructSize(FBoolProperty);
+    InitStructSize(FObjectPropertyBase);
+    InitStructSize(FClassProperty);
+    InitStructSize(FStructProperty);
+    InitStructSize(FArrayProperty);
+    InitStructSize(FDelegateProperty);
+    InitStructSize(FMapProperty);
+    InitStructSize(FSetProperty);
+    InitStructSize(FEnumProperty);
+    InitStructSize(FFieldPathProperty);
+    InitStructSize(FOptionalProperty);
+  }
 }
 
+void CppGenerator::InitPredefinedFunctions() {
+  static auto SortFunctions =
+      [](std::vector<PredefinedFunction> &Functions) -> void {
+    std::sort(Functions.begin(), Functions.end(), ComparePredefinedFunctions);
+  };
 
-void CppGenerator::InitPredefinedFunctions()
-{
-	static auto SortFunctions = [](std::vector<PredefinedFunction>& Functions) -> void
-	{
-		std::sort(Functions.begin(), Functions.end(), ComparePredefinedFunctions);
-	};
+  PredefinedElements &UObjectPredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("Object").GetIndex()];
 
-	PredefinedElements& UObjectPredefs = PredefinedMembers[ObjectArray::FindClassFast("Object").GetIndex()];
-
-	if constexpr (Settings::CppGenerator::bUseSDKGenFormat)
-	{
-		UObjectPredefs.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "inline TUObjectArray&", .NameWithParams = "GetGlobalObjects()", .Body =
-R"({
+  if constexpr (Settings::CppGenerator::bUseSDKGenFormat) {
+    UObjectPredefs.Functions = {
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "inline TUObjectArray&",
+                           .NameWithParams = "GetGlobalObjects()",
+                           .Body =
+                               R"({
 	return GUObjectArray->ObjObjects;
 })",
-				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.CustomTemplateText = "template<typename T>",
-				.ReturnType = "T*", .NameWithParams = "FindObject(const std::string& name)", .Body =
-R"({
+                           .bIsStatic = true,
+                           .bIsConst = false,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .CustomTemplateText = "template<typename T>",
+                           .ReturnType = "T*",
+                           .NameWithParams =
+                               "FindObject(const std::string& name)",
+                           .Body =
+                               R"({
 	for (int i = 0; i < GetGlobalObjects().Num(); ++i)
 	{
 		auto object = GetGlobalObjects().GetByIndex(i);
@@ -2615,29 +3441,37 @@ R"({
 	}
 	return nullptr;
 })",
-				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "UClass*", .NameWithParams = "FindClass(const std::string& name)", .Body =
-R"({
+                           .bIsStatic = true,
+                           .bIsConst = false,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "UClass*",
+                           .NameWithParams =
+                               "FindClass(const std::string& name)",
+                           .Body =
+                               R"({
 	return FindObject<UClass>(name);
 })",
-				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.CustomTemplateText = "template<typename T>",
-				.ReturnType = "T*", .NameWithParams = "GetObjectCasted(std::size_t index)", .Body =
-R"({
+                           .bIsStatic = true,
+                           .bIsConst = false,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .CustomTemplateText = "template<typename T>",
+                           .ReturnType = "T*",
+                           .NameWithParams =
+                               "GetObjectCasted(std::size_t index)",
+                           .Body =
+                               R"({
 	return static_cast<T*>(GetGlobalObjects().GetByIndex(index));
 })",
-				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "std::string", .NameWithParams = "GetName()", .Body =
-R"({
+                           .bIsStatic = true,
+                           .bIsConst = false,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "std::string",
+                           .NameWithParams = "GetName()",
+                           .Body =
+                               R"({
 	std::string name(Name.GetName());
 	if (Name.Number > 0)
 	{
@@ -2651,12 +3485,14 @@ R"({
 	}
 	return name.substr(pos + 1);
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "std::string", .NameWithParams = "GetFullName()", .Body =
-R"({
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = false},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "std::string",
+                           .NameWithParams = "GetFullName()",
+                           .Body =
+                               R"({
 	std::string name;
 	if (Class != nullptr)
 	{
@@ -2672,12 +3508,14 @@ R"({
 	}
 	return name;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "bool", .NameWithParams = "IsA(UClass* cmp)", .Body =
-R"({
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = false},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "bool",
+                           .NameWithParams = "IsA(UClass* cmp)",
+                           .Body =
+                               R"({
 	for (auto super = Class; super; super = static_cast<UClass*>(super->SuperStruct))
 	{
 		if (super == cmp)
@@ -2687,29 +3525,42 @@ R"({
 	}
 	return false;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "void", .NameWithParams = "ProcessEvent(class UFunction* function, void* parms)", .Body = std::format(
-R"({{
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = false},
+        PredefinedFunction{
+            .CustomComment = "",
+            .ReturnType = "void",
+            .NameWithParams =
+                "ProcessEvent(class UFunction* function, void* parms)",
+            .Body = std::format(
+                R"({{
 	return GetVFunction<void(*)(UObject*, class UFunction*, void*)>(this, {})(this, function, parms);
-}})", Off::InSDK::ProcessEvent::PEIndex),
-				.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-			},
-		};
+}})",
+                Off::InSDK::ProcessEvent::PEIndex),
+            .bIsStatic = false,
+            .bIsConst = false,
+            .bIsBodyInline = true},
+    };
 
-		return;
-	}
+    return;
+  }
 
-	UObjectPredefs.Functions =
-	{
-		/* static non-inline functions */
-		PredefinedFunction {
-			.CustomComment = "Finds a UObject in the global object array by full-name, optionally with ECastFlags to reduce heavy string comparison",
-			.ReturnType = "class UObject*", .NameWithParams = "FindObjectImpl(const std::string& FullName, EClassCastFlags RequiredType = EClassCastFlags::None)",
-			.NameWithParamsWithoutDefaults = "FindObjectImpl(const std::string& FullName, EClassCastFlags RequiredType)", .Body =
-R"({
+  UObjectPredefs.Functions = {
+      /* static non-inline functions */
+      PredefinedFunction{
+          .CustomComment =
+              "Finds a UObject in the global object array by full-name, "
+              "optionally with ECastFlags to reduce heavy string comparison",
+          .ReturnType = "class UObject*",
+          .NameWithParams =
+              "FindObjectImpl(const std::string& FullName, EClassCastFlags "
+              "RequiredType = EClassCastFlags::None)",
+          .NameWithParamsWithoutDefaults =
+              "FindObjectImpl(const std::string& FullName, EClassCastFlags "
+              "RequiredType)",
+          .Body =
+              R"({
 	for (int i = 0; i < GObjects->Num(); ++i)
 	{
 		UObject* Object = GObjects->GetByIndex(i);
@@ -2723,13 +3574,22 @@ R"({
 
 	return nullptr;
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "Finds a UObject in the global object array by name, optionally with ECastFlags to reduce heavy string comparison",
-			.ReturnType = "class UObject*", .NameWithParams = "FindObjectFastImpl(const std::string& Name, EClassCastFlags RequiredType = EClassCastFlags::None)",
-			.NameWithParamsWithoutDefaults = "FindObjectFastImpl(const std::string& Name, EClassCastFlags RequiredType)", .Body =
-R"({
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = false},
+      PredefinedFunction{
+          .CustomComment =
+              "Finds a UObject in the global object array by name, optionally "
+              "with ECastFlags to reduce heavy string comparison",
+          .ReturnType = "class UObject*",
+          .NameWithParams =
+              "FindObjectFastImpl(const std::string& Name, EClassCastFlags "
+              "RequiredType = EClassCastFlags::None)",
+          .NameWithParamsWithoutDefaults =
+              "FindObjectFastImpl(const std::string& Name, EClassCastFlags "
+              "RequiredType)",
+          .Body =
+              R"({
 	for (int i = 0; i < GObjects->Num(); ++i)
 	{
 		UObject* Object = GObjects->GetByIndex(i);
@@ -2743,60 +3603,81 @@ R"({
 
 	return nullptr;
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = false
-		},
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = false},
 
-		/* static inline functions */
-		PredefinedFunction {
-			.CustomComment = "",
-			.CustomTemplateText = "template<typename UEType = UObject>",
-			.ReturnType = "UEType*", .NameWithParams = "FindObject(const std::string& Name, EClassCastFlags RequiredType = EClassCastFlags::None)", .Body =
-R"({
+      /* static inline functions */
+      PredefinedFunction{
+          .CustomComment = "",
+          .CustomTemplateText = "template<typename UEType = UObject>",
+          .ReturnType = "UEType*",
+          .NameWithParams =
+              "FindObject(const std::string& Name, EClassCastFlags "
+              "RequiredType = EClassCastFlags::None)",
+          .Body =
+              R"({
 	return static_cast<UEType*>(FindObjectImpl(Name, RequiredType));
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.CustomTemplateText = "template<typename UEType = UObject>",
-			.ReturnType = "UEType*", .NameWithParams = "FindObjectFast(const std::string& Name, EClassCastFlags RequiredType = EClassCastFlags::None)", .Body =
-R"({
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+      PredefinedFunction{
+          .CustomComment = "",
+          .CustomTemplateText = "template<typename UEType = UObject>",
+          .ReturnType = "UEType*",
+          .NameWithParams =
+              "FindObjectFast(const std::string& Name, EClassCastFlags "
+              "RequiredType = EClassCastFlags::None)",
+          .Body =
+              R"({
 	return static_cast<UEType*>(FindObjectFastImpl(Name, RequiredType));
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UClass*", .NameWithParams = "FindClass(const std::string& ClassFullName)", .Body =
-R"({
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UClass*",
+                         .NameWithParams =
+                             "FindClass(const std::string& ClassFullName)",
+                         .Body =
+                             R"({
 	return FindObject<class UClass>(ClassFullName, EClassCastFlags::Class);
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UClass*", .NameWithParams = "FindClassFast(const std::string& ClassName)", .Body =
-R"({
+                         .bIsStatic = true,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UClass*",
+                         .NameWithParams =
+                             "FindClassFast(const std::string& ClassName)",
+                         .Body =
+                             R"({
 	return FindObjectFast<class UClass>(ClassName, EClassCastFlags::Class);
 }
 )",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = true,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-
-		/* non-static non-inline functions */
-		PredefinedFunction {
-			.CustomComment = "Retuns the name of this object",
-			.ReturnType = "std::string", .NameWithParams = "GetName()", .Body =
-R"({
+      /* non-static non-inline functions */
+      PredefinedFunction{.CustomComment = "Retuns the name of this object",
+                         .ReturnType = "std::string",
+                         .NameWithParams = "GetName()",
+                         .Body =
+                             R"({
 	return this ? Name.ToString() : "None";
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "Returns the name of this object in the format 'Class Package.Outer.Object'",
-			.ReturnType = "std::string", .NameWithParams = "GetFullName()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment =
+                             "Returns the name of this object in the format "
+                             "'Class Package.Outer.Object'",
+                         .ReturnType = "std::string",
+                         .NameWithParams = "GetFullName()",
+                         .Body =
+                             R"({
 	if (this && Class)
 	{
 		std::string Temp;
@@ -2816,68 +3697,92 @@ R"({
 
 	return "None";
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction{
-			.CustomComment = "Checks a UObjects' type by Class",
-			.ReturnType = "bool", .NameWithParams = "IsA(const class UClass* TypeClass)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment = "Checks a UObjects' type by Class",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsA(const class UClass* TypeClass)",
+                         .Body =
+                             R"({
 	return Class->IsSubclassOf(TypeClass);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction{
-			.CustomComment = "Checks a UObjects' type by Class name",
-			.ReturnType = "bool", .NameWithParams = "IsA(const class FName& ClassName)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment =
+                             "Checks a UObjects' type by Class name",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsA(const class FName& ClassName)",
+                         .Body =
+                             R"({
 	return Class->IsSubclassOf(ClassName);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction{
-			.CustomComment = "Checks a UObjects' type by TypeFlags",
-			.ReturnType = "bool", .NameWithParams = "IsA(EClassCastFlags TypeFlags)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment =
+                             "Checks a UObjects' type by TypeFlags",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsA(EClassCastFlags TypeFlags)",
+                         .Body =
+                             R"({
 	return (Class->CastFlags & TypeFlags);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction{
-			.CustomComment = "Checks Class->FunctionFlags for TypeFlags",
-			.ReturnType = "bool", .NameWithParams = "HasTypeFlag(EClassCastFlags TypeFlags)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{
+          .CustomComment = "Checks Class->FunctionFlags for TypeFlags",
+          .ReturnType = "bool",
+          .NameWithParams = "HasTypeFlag(EClassCastFlags TypeFlags)",
+          .Body =
+              R"({
 	return (Class->CastFlags & TypeFlags);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction{
-			.CustomComment = "Checks whether this object is a classes' default-object",
-			.ReturnType = "bool", .NameWithParams = "IsDefaultObject()", .Body =
-		R"({
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = false},
+      PredefinedFunction{
+          .CustomComment =
+              "Checks whether this object is a classes' default-object",
+          .ReturnType = "bool",
+          .NameWithParams = "IsDefaultObject()",
+          .Body =
+              R"({
 	return (Flags & EObjectFlags::ClassDefaultObject);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = false},
 
-		/* non-static inline functions */
-		PredefinedFunction{
-			.CustomComment = "Unreal Function to process all UFunction-calls",
-			.ReturnType = "void", .NameWithParams = "ProcessEvent(class UFunction* Function, void* Parms)", .Body = std::format(
-R"({{
+      /* non-static inline functions */
+      PredefinedFunction{
+          .CustomComment = "Unreal Function to process all UFunction-calls",
+          .ReturnType = "void",
+          .NameWithParams =
+              "ProcessEvent(class UFunction* Function, void* Parms)",
+          .Body = std::format(
+              R"({{
 	InSDKUtils::CallGameFunction(InSDKUtils::GetVirtualFunction<void({}*)(const UObject*, class UFunction*, void*)>(this, Offsets::ProcessEventIdx), this, Function, Parms);
-}})", Platform::Is32Bit() ? "__thiscall" : ""),
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-	};
+}})",
+              Platform::Is32Bit() ? "__thiscall" : ""),
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = true},
+  };
 
-	UEClass Struct = ObjectArray::FindClassFast("Struct");
+  UEClass Struct = ObjectArray::FindClassFast("Struct");
 
-	const int32 UStructIdx = Struct ? Struct.GetIndex() : ObjectArray::FindClassFast("struct").GetIndex(); // misspelled on some UE versions.
+  const int32 UStructIdx =
+      Struct ? Struct.GetIndex()
+             : ObjectArray::FindClassFast("struct")
+                   .GetIndex(); // misspelled on some UE versions.
 
-	PredefinedElements& UStructPredefs = PredefinedMembers[UStructIdx];
+  PredefinedElements &UStructPredefs = PredefinedMembers[UStructIdx];
 
-	const char* IsStructOfTypeCode =
-R"({
+  const char *IsStructOfTypeCode =
+      R"({
 	if (!Base)
 		return false;
 
@@ -2890,29 +3795,32 @@ R"({
 	return false;
 })";
 
-	if (Off::UStruct::StructBaseChain != -1)
-	{
-		IsStructOfTypeCode =
-R"({
+  if (Off::UStruct::StructBaseChain != -1) {
+    IsStructOfTypeCode =
+        R"({
 	if (!Base)
 		return false;
 
 	const int32 NumParentStructBasesInChainMinusOne = Base->BaseChain.NumStructBasesInChainMinusOne;
 	return NumParentStructBasesInChainMinusOne <= BaseChain.NumStructBasesInChainMinusOne && BaseChain.StructBaseChainArray[NumParentStructBasesInChainMinusOne] == &Base->BaseChain;
 })";
-	}
+  }
 
-	UStructPredefs.Functions =
-	{
-		PredefinedFunction {
-			.CustomComment = "Checks if this class has a certain base",
-			.ReturnType = "bool", .NameWithParams = "IsSubclassOf(const UStruct* Base)", .Body = IsStructOfTypeCode,
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "Checks if this class has a certain base",
-			.ReturnType = "bool", .NameWithParams = "IsSubclassOf(const FName& BaseClassName)", .Body =
-R"({
+  UStructPredefs.Functions = {
+      PredefinedFunction{.CustomComment =
+                             "Checks if this class has a certain base",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsSubclassOf(const UStruct* Base)",
+                         .Body = IsStructOfTypeCode,
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{
+          .CustomComment = "Checks if this class has a certain base",
+          .ReturnType = "bool",
+          .NameWithParams = "IsSubclassOf(const FName& BaseClassName)",
+          .Body =
+              R"({
 	if (BaseClassName.IsNone())
 		return false;
 
@@ -2924,19 +3832,24 @@ R"({
 
 	return false;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-	};
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = false},
+  };
 
-	PredefinedElements& UClassPredefs = PredefinedMembers[ObjectArray::FindClassFast("Class").GetIndex()];
+  PredefinedElements &UClassPredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("Class").GetIndex()];
 
-	UClassPredefs.Functions =
-	{
-		/* non-static non-inline functions */
-		PredefinedFunction {
-			.CustomComment = "Gets a UFunction from this UClasses' 'Children' list",
-			.ReturnType = "class UFunction*", .NameWithParams = "GetFunction(const char* ClassName, const char* FuncName)", .Body =
-R"({
+  UClassPredefs.Functions = {
+      /* non-static non-inline functions */
+      PredefinedFunction{
+          .CustomComment =
+              "Gets a UFunction from this UClasses' 'Children' list",
+          .ReturnType = "class UFunction*",
+          .NameWithParams =
+              "GetFunction(const char* ClassName, const char* FuncName)",
+          .Body =
+              R"({
 	for(const UStruct* Clss = this; Clss; Clss = Clss->SuperStruct)
 	{
 		if (Clss->GetName() != ClassName)
@@ -2951,20 +3864,22 @@ R"({
 
 	return nullptr;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-	};
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = false},
+  };
 
+  PredefinedElements &UEnginePredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("Engine").GetIndex()];
 
-	PredefinedElements& UEnginePredefs = PredefinedMembers[ObjectArray::FindClassFast("Engine").GetIndex()];
-
-	UEnginePredefs.Functions =
-	{
-		/* static non-inline functions */
-		PredefinedFunction {
-			.CustomComment = "Gets a pointer to a valid UObject of type UEngine",
-			.ReturnType = "class UEngine*", .NameWithParams = "GetEngine()", .Body =
-R"({
+  UEnginePredefs.Functions = {
+      /* static non-inline functions */
+      PredefinedFunction{
+          .CustomComment = "Gets a pointer to a valid UObject of type UEngine",
+          .ReturnType = "class UEngine*",
+          .NameWithParams = "GetEngine()",
+          .Body =
+              R"({
 	static UEngine* GEngine = nullptr;
 
 	if (GEngine)
@@ -2987,41 +3902,46 @@ R"({
 
 	return GEngine; 
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = false
-		},
-	};
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = false},
+  };
 
+  PredefinedElements &UGameEnginePredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("GameEngine").GetIndex()];
 
-	PredefinedElements& UGameEnginePredefs = PredefinedMembers[ObjectArray::FindClassFast("GameEngine").GetIndex()];
-
-	UGameEnginePredefs.Functions =
-	{
-		/* static non-inline functions */
-		PredefinedFunction {
-			.CustomComment = "Returns the result of UEngine::GetEngine() without a type-check, might be dangerous",
-			.ReturnType = "class UGameEngine*", .NameWithParams = "GetEngine()", .Body =
-R"({
+  UGameEnginePredefs.Functions = {
+      /* static non-inline functions */
+      PredefinedFunction{.CustomComment =
+                             "Returns the result of UEngine::GetEngine() "
+                             "without a type-check, might be dangerous",
+                         .ReturnType = "class UGameEngine*",
+                         .NameWithParams = "GetEngine()",
+                         .Body =
+                             R"({
 	return static_cast<UGameEngine*>(UEngine::GetEngine());
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = false
-		},
-	};
+                         .bIsStatic = true,
+                         .bIsConst = false,
+                         .bIsBodyInline = false},
+  };
 
+  PredefinedElements &UWorldPredefs =
+      PredefinedMembers[ObjectArray::FindClassFast("World").GetIndex()];
 
-	PredefinedElements& UWorldPredefs = PredefinedMembers[ObjectArray::FindClassFast("World").GetIndex()];
-
-	constexpr const char* GetWorldThroughGWorldCode = R"(
+  constexpr const char *GetWorldThroughGWorldCode = R"(
 	if constexpr (Offsets::GWorld != 0)
 		return *reinterpret_cast<UWorld**>(InSDKUtils::GetImageBase() + Offsets::GWorld);
 )";
 
-	UWorldPredefs.Functions =
-	{
-		/* static non-inline functions */
-		PredefinedFunction {
-			.CustomComment = "Gets a pointer to the current World of the GameViewport",
-			.ReturnType = "class UWorld*", .NameWithParams = "GetWorld()", .Body =
-std::format(R"({{{}
+  UWorldPredefs.Functions = {
+      /* static non-inline functions */
+      PredefinedFunction{
+          .CustomComment =
+              "Gets a pointer to the current World of the GameViewport",
+          .ReturnType = "class UWorld*",
+          .NameWithParams = "GetWorld()",
+          .Body = std::format(R"({{{}
 	if (UEngine* Engine = UEngine::GetEngine())
 	{{
 		if (!Engine->GameViewport)
@@ -3031,751 +3951,925 @@ std::format(R"({{{}
 	}}
 
 	return nullptr;
-}})", !Settings::CppGenerator::bForceNoGWorldInSDK ?  GetWorldThroughGWorldCode : ""),
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = false
-		},
-	};
+}})",
+                              !Settings::CppGenerator::bForceNoGWorldInSDK
+                                  ? GetWorldThroughGWorldCode
+                                  : ""),
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = false},
+  };
 
-	UEStruct Vector = ObjectArray::FindObjectFast<UEStruct>("Vector");
+  UEStruct Vector = ObjectArray::FindObjectFast<UEStruct>("Vector");
 
-	PredefinedElements& FVectorPredefs = PredefinedMembers[Vector.GetIndex()];
+  PredefinedElements &FVectorPredefs = PredefinedMembers[Vector.GetIndex()];
 
-	FVectorPredefs.Members.push_back(PredefinedMember{
-		PredefinedMember{
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = std::format("using UnderlayingType = {}", (Settings::Internal::bUseLargeWorldCoordinates ? "double" : "float")), .Name = "", .Offset = 0x0, .Size = 0x08, .ArrayDim = 0x1, .Alignment = 0x8,
-			.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF,
-		}
-	});
+  FVectorPredefs.Members.push_back(PredefinedMember{PredefinedMember{
+      .Comment = "NOT AUTO-GENERATED PROPERTY",
+      .Type = std::format(
+          "using UnderlayingType = {}",
+          (Settings::Internal::bUseLargeWorldCoordinates ? "double" : "float")),
+      .Name = "",
+      .Offset = 0x0,
+      .Size = 0x08,
+      .ArrayDim = 0x1,
+      .Alignment = 0x8,
+      .bIsStatic = true,
+      .bIsZeroSizeMember = true,
+      .bIsBitField = false,
+      .BitIndex = 0xFF,
+  }});
 
-	FVectorPredefs.Functions =
-	{
-		/* constructors */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FVector(UnderlayingType X = 0, UnderlayingType Y = 0, UnderlayingType Z = 0)", .Body =
-R"(	: X(X), Y(Y), Z(Z)
+  FVectorPredefs.Functions = {
+      /* constructors */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr",
+                         .NameWithParams =
+                             "FVector(UnderlayingType X = 0, UnderlayingType Y "
+                             "= 0, UnderlayingType Z = 0)",
+                         .Body =
+                             R"(	: X(X), Y(Y), Z(Z)
 {
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FVector(const FVector& other)", .Body =
-R"(	: X(other.X), Y(other.Y), Z(other.Z)
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr",
+                         .NameWithParams = "FVector(const FVector& other)",
+                         .Body =
+                             R"(	: X(other.X), Y(other.Y), Z(other.Z)
 {
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-		/* const operators */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "operator+(const FVector& Other)", .Body =
-R"({
+      /* const operators */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "operator+(const FVector& Other)",
+                         .Body =
+                             R"({
 	return { X + Other.X, Y + Other.Y, Z + Other.Z };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "operator-(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "operator-(const FVector& Other)",
+                         .Body =
+                             R"({
 	return { X - Other.X, Y - Other.Y, Z - Other.Z };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "operator*(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "operator*(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	return { X * Scalar, Y * Scalar, Z * Scalar };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "operator*(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "operator*(const FVector& Other)",
+                         .Body =
+                             R"({
 	return { X * Other.X, Y * Other.Y, Z * Other.Z };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "operator/(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "operator/(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	if (Scalar == 0)
 		return *this;
 
 	return { X / Scalar, Y / Scalar, Z / Scalar };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "operator/(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "operator/(const FVector& Other)",
+                         .Body =
+                             R"({
 	if (Other.X == 0 || Other.Y == 0 || Other.Z == 0)
 		return *this;
 
 	return { X / Other.X, Y / Other.Y, Z / Other.Z };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator==(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "operator==(const FVector& Other)",
+                         .Body =
+                             R"({
 	return X == Other.X && Y == Other.Y && Z == Other.Z;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator!=(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "operator!=(const FVector& Other)",
+                         .Body =
+                             R"({
 	return X != Other.X || Y != Other.Y || Z != Other.Z;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
 
-		/* Non-const operators */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator=(const FVector& other)", .Body =
-R"({
+      /* Non-const operators */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator=(const FVector& other)",
+                         .Body =
+                             R"({
 	X = other.X;
 	Y = other.Y;
 	Z = other.Z;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator+=(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator+=(const FVector& Other)",
+                         .Body =
+                             R"({
 	*this = *this + Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator-=(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator-=(const FVector& Other)",
+                         .Body =
+                             R"({
 	*this = *this - Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator*=(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator*=(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	*this = *this * Scalar;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator*=(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator*=(const FVector& Other)",
+                         .Body =
+                             R"({
 	*this = *this * Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator/=(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator/=(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	*this = *this / Scalar;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "operator/=(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "operator/=(const FVector& Other)",
+                         .Body =
+                             R"({
 	*this = *this / Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-		/* Const functions */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "IsZero()", .Body =
-R"({
+      /* Const functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsZero()",
+                         .Body =
+                             R"({
 	return X == 0 && Y == 0 && Z == 0;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "Dot(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams = "Dot(const FVector& Other)",
+                         .Body =
+                             R"({
 	return (X * Other.X) + (Y * Other.Y) + (Z * Other.Z);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "Magnitude()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams = "Magnitude()",
+                         .Body =
+                             R"({
 	return std::sqrt((X * X) + (Y * Y) + (Z * Z));
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FVector", .NameWithParams = "GetNormalized()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector",
+                         .NameWithParams = "GetNormalized()",
+                         .Body =
+                             R"({
 	return *this / Magnitude();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "GetDistanceTo(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams =
+                             "GetDistanceTo(const FVector& Other)",
+                         .Body =
+                             R"({
 	FVector DiffVector = Other - *this;
 
 	return DiffVector.Magnitude();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "GetDistanceToInMeters(const FVector& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams =
+                             "GetDistanceToInMeters(const FVector& Other)",
+                         .Body =
+                             R"({
 	return GetDistanceTo(Other) * static_cast<UnderlayingType>(0.01);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
 
-
-		/* Non-const functions */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FVector&", .NameWithParams = "Normalize()", .Body =
-R"({
+      /* Non-const functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector&",
+                         .NameWithParams = "Normalize()",
+                         .Body =
+                             R"({
 	*this /= Magnitude();
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+  };
 
-	UEStruct Vector2D = ObjectArray::FindObjectFast<UEStruct>("Vector2D");
+  UEStruct Vector2D = ObjectArray::FindObjectFast<UEStruct>("Vector2D");
 
-	PredefinedElements& FVector2DPredefs = PredefinedMembers[Vector2D.GetIndex()];
-	FVector2DPredefs.Members.push_back(PredefinedMember{
-		PredefinedMember{
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = std::format("using UnderlayingType = {}", (Settings::Internal::bUseLargeWorldCoordinates ? "double" : "float")), .Name = "", .Offset = 0x0, .Size = 0x08, .ArrayDim = 0x1, .Alignment = 0x8,
-			.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF,
-		}
-	});
+  PredefinedElements &FVector2DPredefs = PredefinedMembers[Vector2D.GetIndex()];
+  FVector2DPredefs.Members.push_back(PredefinedMember{PredefinedMember{
+      .Comment = "NOT AUTO-GENERATED PROPERTY",
+      .Type = std::format(
+          "using UnderlayingType = {}",
+          (Settings::Internal::bUseLargeWorldCoordinates ? "double" : "float")),
+      .Name = "",
+      .Offset = 0x0,
+      .Size = 0x08,
+      .ArrayDim = 0x1,
+      .Alignment = 0x8,
+      .bIsStatic = true,
+      .bIsZeroSizeMember = true,
+      .bIsBitField = false,
+      .BitIndex = 0xFF,
+  }});
 
-	FVector2DPredefs.Functions =
-	{
-		/* constructors */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FVector2D(UnderlayingType X = 0, UnderlayingType Y = 0)", .Body =
-R"(	: X(X), Y(Y)
+  FVector2DPredefs.Functions = {
+      /* constructors */
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "constexpr",
+          .NameWithParams =
+              "FVector2D(UnderlayingType X = 0, UnderlayingType Y = 0)",
+          .Body =
+              R"(	: X(X), Y(Y)
 {
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FVector2D(const FVector2D& other)", .Body =
-R"(	: X(other.X), Y(other.Y)
+          .bIsStatic = false,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr",
+                         .NameWithParams = "FVector2D(const FVector2D& other)",
+                         .Body =
+                             R"(	: X(other.X), Y(other.Y)
 {
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-		/* const operators */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "operator+(const FVector2D& Other)", .Body =
-R"({
+      /* const operators */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "operator+(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	return { X + Other.X, Y + Other.Y };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "operator-(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "operator-(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	return { X - Other.X, Y - Other.Y  };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "operator*(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "operator*(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	return { X * Scalar, Y * Scalar };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "operator*(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "operator*(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	return { X * Other.X, Y * Other.Y };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "operator/(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "operator/(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	if (Scalar == 0)
 		return *this;
 
 	return { X / Scalar, Y / Scalar };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "operator/(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "operator/(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	if (Other.X == 0 || Other.Y == 0)
 		return *this;
 
 	return { X / Other.X, Y / Other.Y };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator==(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "operator==(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	return X == Other.X && Y == Other.Y;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator!=(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "operator!=(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	return X != Other.X || Y != Other.Y;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
 
-		/* Non-const operators */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator=(const FVector2D& other)", .Body =
-R"({
+      /* Non-const operators */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator=(const FVector2D& other)",
+                         .Body =
+                             R"({
 	X = other.X;
 	Y = other.Y;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator+=(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator+=(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	*this = *this + Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator-=(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator-=(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	*this = *this - Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator*=(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator*=(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	*this = *this * Scalar;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator*=(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator*=(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	*this = *this * Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator/=(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator/=(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	*this = *this / Scalar;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "operator/=(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "operator/=(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	*this = *this / Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-		/* Const functions */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "IsZero()", .Body =
-R"({
+      /* Const functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsZero()",
+                         .Body =
+                             R"({
 	return X == 0 && Y == 0;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "Dot(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams = "Dot(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	return (X * Other.X) + (Y * Other.Y);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "Magnitude()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams = "Magnitude()",
+                         .Body =
+                             R"({
 	return std::sqrt((X * X) + (Y * Y));
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FVector2D", .NameWithParams = "GetNormalized()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D",
+                         .NameWithParams = "GetNormalized()",
+                         .Body =
+                             R"({
 	return *this / Magnitude();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "GetDistanceTo(const FVector2D& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams =
+                             "GetDistanceTo(const FVector2D& Other)",
+                         .Body =
+                             R"({
 	FVector2D DiffVector = Other - *this;
 
 	return DiffVector.Magnitude();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
 
-
-		/* Non-const functions */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FVector2D&", .NameWithParams = "Normalize()", .Body =
-R"({
+      /* Non-const functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FVector2D&",
+                         .NameWithParams = "Normalize()",
+                         .Body =
+                             R"({
 	*this /= Magnitude();
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+  };
 
-	UEStruct Rotator = ObjectArray::FindObjectFast<UEStruct>("Rotator");
+  UEStruct Rotator = ObjectArray::FindObjectFast<UEStruct>("Rotator");
 
-	PredefinedElements& FRotatorPredefs = PredefinedMembers[Rotator.GetIndex()];
+  PredefinedElements &FRotatorPredefs = PredefinedMembers[Rotator.GetIndex()];
 
-	FRotatorPredefs.Members.push_back(PredefinedMember{
-		PredefinedMember{
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = std::format("using UnderlayingType = {}", (Settings::Internal::bUseLargeWorldCoordinates ? "double" : "float")), .Name = "", .Offset = 0x0, .Size = 0x08, .ArrayDim = 0x1, .Alignment = 0x8,
-			.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF,
-		}
-		});
+  FRotatorPredefs.Members.push_back(PredefinedMember{PredefinedMember{
+      .Comment = "NOT AUTO-GENERATED PROPERTY",
+      .Type = std::format(
+          "using UnderlayingType = {}",
+          (Settings::Internal::bUseLargeWorldCoordinates ? "double" : "float")),
+      .Name = "",
+      .Offset = 0x0,
+      .Size = 0x08,
+      .ArrayDim = 0x1,
+      .Alignment = 0x8,
+      .bIsStatic = true,
+      .bIsZeroSizeMember = true,
+      .bIsBitField = false,
+      .BitIndex = 0xFF,
+  }});
 
-	FRotatorPredefs.Functions =
-	{
-		/* constructors */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FRotator(UnderlayingType Pitch = 0, UnderlayingType Yaw = 0, UnderlayingType Roll = 0)", .Body =
-R"(	: Pitch(Pitch), Yaw(Yaw), Roll(Roll)
+  FRotatorPredefs.Functions = {
+      /* constructors */
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "constexpr",
+          .NameWithParams =
+              "FRotator(UnderlayingType Pitch = 0, UnderlayingType Yaw = 0, "
+              "UnderlayingType Roll = 0)",
+          .Body =
+              R"(	: Pitch(Pitch), Yaw(Yaw), Roll(Roll)
 {
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FRotator(const FRotator& other)", .Body =
-R"(	: Pitch(other.Pitch), Yaw(other.Yaw), Roll(other.Roll)
+          .bIsStatic = false,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "constexpr",
+          .NameWithParams = "FRotator(const FRotator& other)",
+          .Body =
+              R"(	: Pitch(other.Pitch), Yaw(other.Yaw), Roll(other.Roll)
 {
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		
-		/* static functions */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "ClampAxis(UnderlayingType Angle)", .Body =
-R"({
+          .bIsStatic = false,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+
+      /* static functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams = "ClampAxis(UnderlayingType Angle)",
+                         .Body =
+                             R"({
 	Angle = std::fmod(Angle, static_cast<UnderlayingType>(360));
 	if (Angle < static_cast<UnderlayingType>(0))
 		Angle += static_cast<UnderlayingType>(360);
 
 	return Angle;
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "UnderlayingType", .NameWithParams = "NormalizeAxis(UnderlayingType Angle)", .Body =
-R"({
+                         .bIsStatic = true,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "UnderlayingType",
+                         .NameWithParams =
+                             "NormalizeAxis(UnderlayingType Angle)",
+                         .Body =
+                             R"({
 	Angle = ClampAxis(Angle);
 	if (Angle > static_cast<UnderlayingType>(180))
 		Angle -= static_cast<UnderlayingType>(360);
 
 	return Angle;
 })",
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = true,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-		/* const operators */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "operator+(const FRotator& Other)", .Body =
-R"({
+      /* const operators */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "operator+(const FRotator& Other)",
+                         .Body =
+                             R"({
 	return { Pitch + Other.Pitch, Yaw + Other.Yaw, Roll + Other.Roll };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "operator-(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "operator-(const FRotator& Other)",
+                         .Body =
+                             R"({
 	return { Pitch - Other.Pitch, Yaw - Other.Yaw, Roll - Other.Roll };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "operator*(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "operator*(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	return { Pitch * Scalar, Yaw * Scalar, Roll * Scalar };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "operator*(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "operator*(const FRotator& Other)",
+                         .Body =
+                             R"({
 	return { Pitch * Other.Pitch, Yaw * Other.Yaw, Roll * Other.Roll };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "operator/(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "operator/(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	if (Scalar == 0)
 		return *this;
 
 	return { Pitch / Scalar, Yaw / Scalar, Roll / Scalar };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "operator/(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "operator/(const FRotator& Other)",
+                         .Body =
+                             R"({
 	if (Other.Pitch == 0 || Other.Yaw == 0 || Other.Roll == 0)
 		return *this;
 
 	return { Pitch / Other.Pitch, Yaw / Other.Yaw, Roll / Other.Roll };
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator==(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "operator==(const FRotator& Other)",
+                         .Body =
+                             R"({
 	return Pitch == Other.Pitch && Yaw == Other.Yaw && Roll == Other.Roll;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator!=(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "operator!=(const FRotator& Other)",
+                         .Body =
+                             R"({
 	return Pitch != Other.Pitch || Yaw != Other.Yaw || Roll != Other.Roll;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
 
-		/* Non-const operators */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator=(const FRotator& other)", .Body =
-R"({
+      /* Non-const operators */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator=(const FRotator& other)",
+                         .Body =
+                             R"({
 	Pitch = other.Pitch;
 	Yaw = other.Yaw;
 	Roll = other.Roll;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator+=(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator+=(const FRotator& Other)",
+                         .Body =
+                             R"({
 	*this = *this + Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator-=(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator-=(const FRotator& Other)",
+                         .Body =
+                             R"({
 	*this = *this - Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator*=(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator*=(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	*this = *this * Scalar;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator*=(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator*=(const FRotator& Other)",
+                         .Body =
+                             R"({
 	*this = *this * Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator/=(UnderlayingType Scalar)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator/=(UnderlayingType Scalar)",
+                         .Body =
+                             R"({
 	*this = *this / Scalar;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "operator/=(const FRotator& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "operator/=(const FRotator& Other)",
+                         .Body =
+                             R"({
 	*this = *this / Other;
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
 
-		/* Const functions */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FRotator", .NameWithParams = "GetNormalized()", .Body =
-R"({
+      /* Const functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator",
+                         .NameWithParams = "GetNormalized()",
+                         .Body =
+                             R"({
 	FRotator rotator = *this;
 	rotator.Normalize();
 
 	return rotator;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "IsZero()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams = "IsZero()",
+                         .Body =
+                             R"({
 	return ClampAxis(Pitch) == 0 && ClampAxis(Yaw) == 0 && ClampAxis(Roll) == 0;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
 
-		/* Non-const functions */
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "Normalize()", .Body =
-R"({
+      /* Non-const functions */
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "Normalize()",
+                         .Body =
+                             R"({
 	Pitch = NormalizeAxis(Pitch);
 	Yaw = NormalizeAxis(Yaw);
 	Roll = NormalizeAxis(Roll);
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "FRotator&", .NameWithParams = "Clamp()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "FRotator&",
+                         .NameWithParams = "Clamp()",
+                         .Body =
+                             R"({
 	Pitch = ClampAxis(Pitch);
 	Yaw = ClampAxis(Yaw);
 	Roll = ClampAxis(Roll);
 
 	return *this;
 })",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+  };
 
-	SortFunctions(UObjectPredefs.Functions);
-	SortFunctions(UClassPredefs.Functions);
-	SortFunctions(UEnginePredefs.Functions);
-	SortFunctions(UGameEnginePredefs.Functions);
-	SortFunctions(UWorldPredefs.Functions);
-	SortFunctions(FVectorPredefs.Functions);
-	SortFunctions(FVector2DPredefs.Functions);
-	SortFunctions(FRotatorPredefs.Functions);
+  SortFunctions(UObjectPredefs.Functions);
+  SortFunctions(UClassPredefs.Functions);
+  SortFunctions(UEnginePredefs.Functions);
+  SortFunctions(UGameEnginePredefs.Functions);
+  SortFunctions(UWorldPredefs.Functions);
+  SortFunctions(FVectorPredefs.Functions);
+  SortFunctions(FVector2DPredefs.Functions);
+  SortFunctions(FRotatorPredefs.Functions);
 }
-
 
 /* Reformat a captured-via-stringification lambda source so it doesn't emit as a
  * single mega-line. Macro stringification collapses all inter-token whitespace
@@ -3784,86 +4878,99 @@ R"({
  * Heuristic: open-brace -> newline+indent, close-brace -> newline (dedent),
  * semicolon (at paren-depth 0) -> newline. String/char literals are passed
  * through verbatim so payload contents aren't reflowed. */
-static std::string PrettyPrintCapturedLambda(std::string Raw)
-{
-	std::string Out;
-	Out.reserve(Raw.size() * 2);
+static std::string PrettyPrintCapturedLambda(std::string Raw) {
+  std::string Out;
+  Out.reserve(Raw.size() * 2);
 
-	int Depth = 0;
-	int ParenDepth = 0;
-	bool InString = false;
-	char StringDelim = 0;
+  int Depth = 0;
+  int ParenDepth = 0;
+  bool InString = false;
+  char StringDelim = 0;
 
-	auto NewlineIndent = [&](int D)
-	{
-		Out += '\n';
-		Out += '\t';                       // base indent (struct member line)
-		for (int i = 0; i < D; ++i) Out += '\t';
-	};
+  auto NewlineIndent = [&](int D) {
+    Out += '\n';
+    Out += '\t'; // base indent (struct member line)
+    for (int i = 0; i < D; ++i)
+      Out += '\t';
+  };
 
-	for (size_t i = 0; i < Raw.size(); ++i)
-	{
-		const char c = Raw[i];
+  for (size_t i = 0; i < Raw.size(); ++i) {
+    const char c = Raw[i];
 
-		if (InString)
-		{
-			Out += c;
-			if (c == StringDelim && (i == 0 || Raw[i-1] != '\\')) InString = false;
-			continue;
-		}
-		if (c == '"' || c == '\'')
-		{
-			InString = true;
-			StringDelim = c;
-			Out += c;
-			continue;
-		}
+    if (InString) {
+      Out += c;
+      if (c == StringDelim && (i == 0 || Raw[i - 1] != '\\'))
+        InString = false;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      InString = true;
+      StringDelim = c;
+      Out += c;
+      continue;
+    }
 
-		if (c == '(') { ++ParenDepth; Out += c; continue; }
-		if (c == ')') { --ParenDepth; Out += c; continue; }
+    if (c == '(') {
+      ++ParenDepth;
+      Out += c;
+      continue;
+    }
+    if (c == ')') {
+      --ParenDepth;
+      Out += c;
+      continue;
+    }
 
-		if (c == '{')
-		{
-			size_t j = i + 1;
-			while (j < Raw.size() && std::isspace(static_cast<unsigned char>(Raw[j]))) ++j;
-			if (j < Raw.size() && Raw[j] == '}') { Out += "{}"; i = j; continue; }
-			Out += c;
-			++Depth;
-			NewlineIndent(Depth);
-			while (i + 1 < Raw.size() && std::isspace(static_cast<unsigned char>(Raw[i+1]))) ++i;
-			continue;
-		}
-		if (c == '}')
-		{
-			--Depth;
-			NewlineIndent(Depth);
-			Out += c;
-			continue;
-		}
-		if (c == ';' && ParenDepth == 0)
-		{
-			Out += c;
-			while (i + 1 < Raw.size() && std::isspace(static_cast<unsigned char>(Raw[i+1]))) ++i;
-			if (i + 1 < Raw.size() && Raw[i+1] != '}') NewlineIndent(Depth);
-			continue;
-		}
+    if (c == '{') {
+      size_t j = i + 1;
+      while (j < Raw.size() && std::isspace(static_cast<unsigned char>(Raw[j])))
+        ++j;
+      if (j < Raw.size() && Raw[j] == '}') {
+        Out += "{}";
+        i = j;
+        continue;
+      }
+      Out += c;
+      ++Depth;
+      NewlineIndent(Depth);
+      while (i + 1 < Raw.size() &&
+             std::isspace(static_cast<unsigned char>(Raw[i + 1])))
+        ++i;
+      continue;
+    }
+    if (c == '}') {
+      --Depth;
+      NewlineIndent(Depth);
+      Out += c;
+      continue;
+    }
+    if (c == ';' && ParenDepth == 0) {
+      Out += c;
+      while (i + 1 < Raw.size() &&
+             std::isspace(static_cast<unsigned char>(Raw[i + 1])))
+        ++i;
+      if (i + 1 < Raw.size() && Raw[i + 1] != '}')
+        NewlineIndent(Depth);
+      continue;
+    }
 
-		if (std::isspace(static_cast<unsigned char>(c)))
-		{
-			if (Out.empty() || Out.back() == ' ' || Out.back() == '\t' || Out.back() == '\n') continue;
-			Out += ' ';
-			continue;
-		}
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      if (Out.empty() || Out.back() == ' ' || Out.back() == '\t' ||
+          Out.back() == '\n')
+        continue;
+      Out += ' ';
+      continue;
+    }
 
-		Out += c;
-	}
-	return Out;
+    Out += c;
+  }
+  return Out;
 }
 
-void CppGenerator::GenerateSDKGenBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp)
-{
-	const std::string CustomIncludes =
-R"(#include <cstdint>
+void CppGenerator::GenerateSDKGenBasicFiles(StreamType &BasicHpp,
+                                            StreamType &BasicCpp) {
+  const std::string CustomIncludes =
+      R"(#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -3877,11 +4984,13 @@ R"(#include <cstdint>
 #endif
 )";
 
-	WriteFileHead(BasicHpp, nullptr, EFileType::BasicHpp, "Basic SDK types", CustomIncludes);
-	WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp, "Basic SDK implementations");
+  WriteFileHead(BasicHpp, nullptr, EFileType::BasicHpp, "Basic SDK types",
+                CustomIncludes);
+  WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp,
+                "Basic SDK implementations");
 
-	BasicHpp <<
-R"(using int8 = int8_t;
+  BasicHpp <<
+      R"(using int8 = int8_t;
 using int16 = int16_t;
 using int32 = int32_t;
 using int64 = int64_t;
@@ -3933,10 +5042,9 @@ public:
 
 )";
 
-	if (Off::InSDK::ObjArray::ChunkSize > 0)
-	{
-		BasicHpp << std::format(
-R"(class TUObjectArray
+  if (Off::InSDK::ObjArray::ChunkSize > 0) {
+    BasicHpp << std::format(
+        R"(class TUObjectArray
 {{
 public:
 	static constexpr int32_t NumElementsPerChunk = {};
@@ -3973,12 +5081,11 @@ private:
 	int32_t NumChunks;
 }};
 
-)", Off::InSDK::ObjArray::ChunkSize);
-	}
-	else
-	{
-		BasicHpp <<
-R"(class TUObjectArray
+)",
+        Off::InSDK::ObjArray::ChunkSize);
+  } else {
+    BasicHpp <<
+        R"(class TUObjectArray
 {
 public:
 	inline int32_t Num() const
@@ -4007,10 +5114,10 @@ private:
 };
 
 )";
-	}
+  }
 
-	BasicHpp <<
-R"(class FUObjectArray
+  BasicHpp <<
+      R"(class FUObjectArray
 {
 public:
 	int32_t ObjFirstGCIndex;
@@ -4060,10 +5167,9 @@ private:
 
 )";
 
-	if (Settings::Internal::bUseNamePool)
-	{
-		BasicHpp <<
-R"(struct FNameEntryHeader
+  if (Settings::Internal::bUseNamePool) {
+    BasicHpp <<
+        R"(struct FNameEntryHeader
 {
 	uint16_t bIsWide : 1;
 	uint16_t LowercaseProbeHash : 5;
@@ -4127,11 +5233,9 @@ struct FName
 };
 
 )";
-	}
-	else
-	{
-		BasicHpp <<
-R"(class FNameEntry
+  } else {
+    BasicHpp <<
+        R"(class FNameEntry
 {
 public:
 	static const auto NAME_WIDE_MASK = 0x1;
@@ -4270,10 +5374,10 @@ struct FName
 };
 
 )";
-	}
+  }
 
-	BasicHpp <<
-R"(struct FString : private TArray<unsigned short>
+  BasicHpp <<
+      R"(struct FString : private TArray<unsigned short>
 {
 	inline FString() {}
 
@@ -4288,6 +5392,20 @@ R"(struct FString : private TArray<unsigned short>
 
 	FString(const wchar_t* s) : FString(std::wstring(s)) {}
 	FString(const wchar_t* s, int len) : FString(std::wstring(s, s + len)) {}
+
+	FString(const std::string& s)
+	{
+		std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
+		std::wstring ws = converter.from_bytes(s);
+		Max = Count = !ws.empty() ? static_cast<int32_t>((ws.length() * 2) + 1) : 0;
+		if (Count)
+		{
+			Data = const_cast<unsigned short*>(reinterpret_cast<const unsigned short*>(ws.data()));
+		}
+	}
+
+	FString(const char* s) : FString(std::string(s)) {}
+	FString(const char* s, int len) : FString(std::string(s, s + len)) {}
 
 	inline bool IsValid() const
 	{
@@ -4484,10 +5602,10 @@ struct TOptional
 };
 )";
 
-	WriteFileEnd(BasicHpp, EFileType::BasicHpp);
+  WriteFileEnd(BasicHpp, EFileType::BasicHpp);
 
-	BasicCpp << std::format(
-R"({}* FName::GNames = nullptr;
+  BasicCpp << std::format(
+      R"({}* FName::GNames = nullptr;
 FUObjectArray* UObject::GUObjectArray = nullptr;
 
 bool FWeakObjectPtr::IsValid() const
@@ -4515,21 +5633,23 @@ UObject* FWeakObjectPtr::Get() const
 	}}
 	return nullptr;
 }}
-)", Settings::Internal::bUseNamePool ? "FNamePool" : "TNameEntryArray");
+)",
+      Settings::Internal::bUseNamePool ? "FNamePool" : "TNameEntryArray");
 
-	WriteFileEnd(BasicCpp, EFileType::BasicCpp);
+  WriteFileEnd(BasicCpp, EFileType::BasicCpp);
 }
 
-void CppGenerator::GenerateBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp, StreamType& AssertionsFile)
-{
-	namespace CppSettings = Settings::CppGenerator;
+void CppGenerator::GenerateBasicFiles(StreamType &BasicHpp,
+                                      StreamType &BasicCpp,
+                                      StreamType &AssertionsFile) {
+  namespace CppSettings = Settings::CppGenerator;
 
-	static auto SortMembers = [](std::vector<PredefinedMember>& Members) -> void
-	{
-		std::sort(Members.begin(), Members.end(), ComparePredefinedMembers);
-	};
+  static auto SortMembers = [](std::vector<PredefinedMember> &Members) -> void {
+    std::sort(Members.begin(), Members.end(), ComparePredefinedMembers);
+  };
 
-	const std::string SDKMacroDefinitions = std::format(R"(
+  const std::string SDKMacroDefinitions = std::format(
+      R"(
 
 /*
 * Macros for opening and closing namespaces, in order to allow to remove the SDK namespace when importing the SDK into IDA.
@@ -4553,24 +5673,31 @@ void CppGenerator::GenerateBasicFiles(StreamType& BasicHpp, StreamType& BasicCpp
 #define SDK_PARAM_NAMESPACE_START namespace {} {{
 #define SDK_PARAM_NAMESPACE_END }}
 
-)", Settings::Config::SDKNamespaceName, CppSettings::ParamNamespaceName);
+)",
+      Settings::Config::SDKNamespaceName, CppSettings::ParamNamespaceName);
 
-	const std::string CustomIncludes = std::format(R"(#define VC_EXTRALEAN
+  const std::string CustomIncludes = std::format(
+      R"(#define VC_EXTRALEAN
 #define WIN32_LEAN_AND_MEAN
 {}
 #include <string>
 #include <functional>
 #include <type_traits>
 #include <mach/mach.h>
-)", (!Settings::Config::SDKNamespaceName.empty() ? SDKMacroDefinitions : ""));
+)",
+      (!Settings::Config::SDKNamespaceName.empty() ? SDKMacroDefinitions : ""));
 
-	WriteFileHead(BasicHpp, nullptr, EFileType::BasicHpp, "Basic file containing structs required by the SDK", CustomIncludes);
-	WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp, "Basic file containing function-implementations from Basic.hpp", "#include <mach-o/dyld.h>");
+  WriteFileHead(BasicHpp, nullptr, EFileType::BasicHpp,
+                "Basic file containing structs required by the SDK",
+                CustomIncludes);
+  WriteFileHead(BasicCpp, nullptr, EFileType::BasicCpp,
+                "Basic file containing function-implementations from Basic.hpp",
+                "#include <mach-o/dyld.h>");
 
-
-	/* use namespace of UnrealContainers (brings UC::TCHAR alias into scope; defined in UnrealContainers.hpp) */
-	BasicHpp <<
-		R"(
+  /* use namespace of UnrealContainers (brings UC::TCHAR alias into scope;
+   * defined in UnrealContainers.hpp) */
+  BasicHpp <<
+      R"(
 using namespace UC;
 
 /* Mach-backed IsBadReadPtr — emitted so generated decryption lambdas
@@ -4594,15 +5721,17 @@ inline bool IsBadReadPtr(uintptr_t Addr) { return IsBadReadPtr(reinterpret_cast<
 
 )";
 
-	BasicHpp << "\n#include \"../NameCollisions.inl\"\n";
+  BasicHpp << "\n#include \"../NameCollisions.inl\"\n";
 
-	std::string GetNameEntryFromNameOffsetText;
+  std::string GetNameEntryFromNameOffsetText;
 
-	if (Off::InSDK::Name::bIsAppendStringInlinedAndUsed)
-		GetNameEntryFromNameOffsetText = std::format("\n	constexpr int32 GetNameEntry      = 0x{:08X};", Off::InSDK::Name::GetNameEntryFromName);
+  if (Off::InSDK::Name::bIsAppendStringInlinedAndUsed)
+    GetNameEntryFromNameOffsetText =
+        std::format("\n	constexpr int32 GetNameEntry      = 0x{:08X};",
+                    Off::InSDK::Name::GetNameEntryFromName);
 
-	/* Offsets and disclaimer */
-	BasicHpp << std::format(R"(
+  /* Offsets and disclaimer */
+  BasicHpp << std::format(R"(
 /*
 * Disclaimer:
 *	- The 'GNames' is only a fallback and null by default, FName::AppendString is used
@@ -4617,29 +5746,27 @@ namespace Offsets
 	constexpr int32 ProcessEvent      = 0x{:08X};
 	constexpr int32 ProcessEventIdx   = 0x{:08X};
 }}
-)", std::max(Off::InSDK::ObjArray::GObjects, 0x0),
-	std::max(Off::InSDK::Name::AppendNameToString, 0x0),
-	GetNameEntryFromNameOffsetText,
-	std::max(Off::InSDK::NameArray::GNames, 0x0),
-	std::max(Off::InSDK::World::GWorld, 0x0),
-	std::max(Off::InSDK::ProcessEvent::PEOffset, 0x0),
-	Off::InSDK::ProcessEvent::PEIndex);
+)",
+                          std::max(Off::InSDK::ObjArray::GObjects, 0x0),
+                          std::max(Off::InSDK::Name::AppendNameToString, 0x0),
+                          GetNameEntryFromNameOffsetText,
+                          std::max(Off::InSDK::NameArray::GNames, 0x0),
+                          std::max(Off::InSDK::World::GWorld, 0x0),
+                          std::max(Off::InSDK::ProcessEvent::PEOffset, 0x0),
+                          Off::InSDK::ProcessEvent::PEIndex);
 
-
-	// Start Namespace 'InSDKUtils'
-	BasicHpp <<
-		R"(
+  // Start Namespace 'InSDKUtils'
+  BasicHpp <<
+      R"(
 namespace InSDKUtils
 {
 )";
 
+  /* Custom 'GetImageBase' function */
+  BasicHpp << "\tuintptr_t GetImageBase();\n\n";
 
-	/* Custom 'GetImageBase' function */
-	BasicHpp << "\tuintptr_t GetImageBase();\n\n";
-
-
-	/* GetVirtualFunction(const void* ObjectInstance, int32 Index) function */
-	BasicHpp << R"(	template<typename FuncType>
+  /* GetVirtualFunction(const void* ObjectInstance, int32 Index) function */
+  BasicHpp << R"(	template<typename FuncType>
 	inline FuncType GetVirtualFunction(const void* ObjectInstance, int32 Index)
 	{
 		void** VTable = *reinterpret_cast<void***>(const_cast<void*>(ObjectInstance));
@@ -4648,17 +5775,19 @@ namespace InSDKUtils
 	}
 )";
 
-	//Customizable part of Cpp code to allow for a custom 'CallGameFunction' function
-	BasicHpp << CppSettings::CallGameFunction;
+  // Customizable part of Cpp code to allow for a custom 'CallGameFunction'
+  // function
+  BasicHpp << CppSettings::CallGameFunction;
 
-	BasicHpp << "}\n\n";
-	// End Namespace 'InSDKUtils'
+  BasicHpp << "}\n\n";
+  // End Namespace 'InSDKUtils'
 
-	/* Custom 'GetImageBase' function */
-	BasicCpp << std::format(R"(uintptr_t InSDKUtils::GetImageBase()
-{})", Settings::CppGenerator::GetImageBaseFuncBody);
+  /* Custom 'GetImageBase' function */
+  BasicCpp << std::format(R"(uintptr_t InSDKUtils::GetImageBase()
+{})",
+                          Settings::CppGenerator::GetImageBaseFuncBody);
 
-	BasicHpp << R"(
+  BasicHpp << R"(
 // Forward declarations because in-line forward declarations make the compiler think 'GetStaticClass()' is a class template
 class UClass;
 class UObject;
@@ -4667,7 +5796,7 @@ class UFunction;
 class FName;
 )";
 
-	BasicHpp << R"(
+  BasicHpp << R"(
 namespace BasicFilesImplUtils
 {
 	// Helper functions for GetStaticClass and GetStaticBPGeneratedClass
@@ -4690,7 +5819,7 @@ namespace BasicFilesImplUtils
 }
 )";
 
-	BasicCpp << R"(
+  BasicCpp << R"(
 class UClass* BasicFilesImplUtils::FindClassByName(const std::string& Name, bool bByFullName)
 {
 	return bByFullName ? UObject::FindClass(Name) : UObject::FindClassFast(Name);
@@ -4751,11 +5880,11 @@ UObject* BasicFilesImplUtils::GetDefaultObjectImpl(UClass* Class)
 }
 )";
 
-	BasicHpp << R"(
+  BasicHpp << R"(
 const FName& GetStaticName(const TCHAR* Name, FName& StaticName);
 )";
 
-	BasicCpp << R"(
+  BasicCpp << R"(
 const FName& GetStaticName(const TCHAR* Name, FName& StaticName)
 {
 	if (StaticName.IsNone())
@@ -4767,8 +5896,9 @@ const FName& GetStaticName(const TCHAR* Name, FName& StaticName)
 }
 )";
 
-	/* Implementation of 'UObject::StaticClass()', templated to allow for a per-class local static class-pointer */
-	BasicHpp << R"(
+  /* Implementation of 'UObject::StaticClass()', templated to allow for a
+   * per-class local static class-pointer */
+  BasicHpp << R"(
 template<bool bIsFullName = false>
 class UClass* GetStaticClassImpl(const char* Name, class UClass*& StaticClass)
 {
@@ -4786,8 +5916,9 @@ class UClass* GetStaticClassImpl(const char* Name, class UClass*& StaticClass)
 }
 )";
 
-	/* Implementation of 'UObject::StaticClass()' for 'BlueprintGeneratedClass', templated to allow for a per-class local static class-index */
-	BasicHpp << R"(
+  /* Implementation of 'UObject::StaticClass()' for 'BlueprintGeneratedClass',
+   * templated to allow for a per-class local static class-index */
+  BasicHpp << R"(
 template<bool bIsFullName = false>
 class UClass* GetStaticBPGeneratedClass(const char* Name, int32& ClassIdx, uint64& ClassNameIdx)
 {
@@ -4833,8 +5964,9 @@ class UClass* GetStaticBPGeneratedClass(const char* Name, int32& ClassIdx, uint6
 }
 )";
 
-	/* Implementation of 'UObject::StaticClass()', templated to allow for a per-object local static */
-	BasicHpp << R"(
+  /* Implementation of 'UObject::StaticClass()', templated to allow for a
+   * per-object local static */
+  BasicHpp << R"(
 template<class ClassType>
 ClassType* GetDefaultObjImpl()
 {
@@ -4842,7 +5974,7 @@ ClassType* GetDefaultObjImpl()
 }
 )";
 
-	BasicHpp << R"(
+  BasicHpp << R"(
 #define STATIC_CLASS_IMPL(NameString) \
 { \
     static UClass* Clss = nullptr; \
@@ -4876,185 +6008,292 @@ ClassType* GetDefaultObjImpl()
 }
 )";
 
-	// Start class 'FUObjectItem'
-	PredefinedStruct FUObjectItem = PredefinedStruct{
-		.UniqueName = "FUObjectItem", .Size = Off::InSDK::ObjArray::FUObjectItemSize, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-	};
+  // Start class 'FUObjectItem'
+  PredefinedStruct FUObjectItem =
+      PredefinedStruct{.UniqueName = "FUObjectItem",
+                       .Size = Off::InSDK::ObjArray::FUObjectItemSize,
+                       .Alignment = alignof(void *),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = true,
+                       .bIsClass = false,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
-	FUObjectItem.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class UObject*", .Name = "Object", .Offset = Off::InSDK::ObjArray::FUObjectItemInitialOffset, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  FUObjectItem.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class UObject*",
+                       .Name = "Object",
+                       .Offset =
+                           Off::InSDK::ObjArray::FUObjectItemInitialOffset,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	GenerateStruct(&FUObjectItem, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FUObjectItem, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
-	constexpr const char* DefaultDecryption = R"([](void* ObjPtr) -> uint8*
+  constexpr const char *DefaultDecryption = R"([](void* ObjPtr) -> uint8*
 	{
 		return reinterpret_cast<uint8*>(ObjPtr);
 	})";
 
-	std::string DecryptionStrToUse = ObjectArray::DecryptionLambdaStr.empty() ? DefaultDecryption : PrettyPrintCapturedLambda(std::move(ObjectArray::DecryptionLambdaStr));
-//#error Fix this and fix alignof(UObject) == 0x1
-	if (Off::InSDK::ObjArray::ChunkSize <= 0)
-	{
+  std::string DecryptionStrToUse = ObjectArray::DecryptionLambdaStr.empty()
+                                       ? DefaultDecryption
+                                       : PrettyPrintCapturedLambda(std::move(
+                                             ObjectArray::DecryptionLambdaStr));
+  // #error Fix this and fix alignof(UObject) == 0x1
+  if (Off::InSDK::ObjArray::ChunkSize <= 0) {
 #undef max
-		const auto& ObjectsArrayLayout = Off::FUObjectArray::FixedLayout;
-		const int32 ObjectArraySize = std::max({ ObjectsArrayLayout.ObjectsOffset + sizeof(void*), ObjectsArrayLayout.NumObjectsOffset + sizeof(int), ObjectsArrayLayout.MaxObjectsOffset + sizeof(int),});
+    const auto &ObjectsArrayLayout = Off::FUObjectArray::FixedLayout;
+    const int32 ObjectArraySize = std::max({
+        ObjectsArrayLayout.ObjectsOffset + sizeof(void *),
+        ObjectsArrayLayout.NumObjectsOffset + sizeof(int),
+        ObjectsArrayLayout.MaxObjectsOffset + sizeof(int),
+    });
 #define max(A, B) (A > B ? A : B)
 
-		// Start class 'TUObjectArray'
-		PredefinedStruct TUObjectArray = PredefinedStruct{
-			.UniqueName = "TUObjectArray", .Size = ObjectArraySize, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-		};
+    // Start class 'TUObjectArray'
+    PredefinedStruct TUObjectArray =
+        PredefinedStruct{.UniqueName = "TUObjectArray",
+                         .Size = ObjectArraySize,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = true,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		TUObjectArray.Properties =
-		{
-			/* Static members of TUObjectArray */
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptPtr = " + DecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
+    TUObjectArray.Properties = {
+        /* Static members of TUObjectArray */
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptPtr = " +
+                                  DecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
 
-			/* Non-static members of TUObjectArray */
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "struct FUObjectItem*", .Name = "Objects", .Offset = ObjectsArrayLayout.ObjectsOffset, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "MaxElements", .Offset = ObjectsArrayLayout.MaxObjectsOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "NumElements", .Offset = ObjectsArrayLayout.NumObjectsOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+        /* Non-static members of TUObjectArray */
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "struct FUObjectItem*",
+                         .Name = "Objects",
+                         .Offset = ObjectsArrayLayout.ObjectsOffset,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "MaxElements",
+                         .Offset = ObjectsArrayLayout.MaxObjectsOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "NumElements",
+                         .Offset = ObjectsArrayLayout.NumObjectsOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		TUObjectArray.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "inline int32", .NameWithParams = "Num()", .Body =
-R"({
+    TUObjectArray.Functions = {
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "inline int32",
+                           .NameWithParams = "Num()",
+                           .Body =
+                               R"({
 	return NumElements;
 }
-)",				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "FUObjectItem*", .NameWithParams = "GetDecrytedObjPtr()", .Body =
-R"({
+)",
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "FUObjectItem*",
+                           .NameWithParams = "GetDecrytedObjPtr()",
+                           .Body =
+                               R"({
 	return reinterpret_cast<FUObjectItem*>(DecryptPtr(Objects));
 }
-)",				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "inline class UObject*", .NameWithParams = "GetByIndex(const int32 Index)", .Body =
-R"({
+)",
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "inline class UObject*",
+                           .NameWithParams = "GetByIndex(const int32 Index)",
+                           .Body =
+                               R"({
 	if (Index < 0 || Index > NumElements)
 		return nullptr;
 
 	return GetDecrytedObjPtr()[Index].Object;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
-		SortMembers(TUObjectArray.Properties);
-		GenerateStruct(&TUObjectArray, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
-	else
-	{
+    SortMembers(TUObjectArray.Properties);
+    GenerateStruct(&TUObjectArray, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+  } else {
 
 #undef max
-		const auto& ObjectsArrayLayout = Off::FUObjectArray::ChunkedFixedLayout;
-		const int32 ObjectArraySize = std::max({
-			ObjectsArrayLayout.ObjectsOffset + sizeof(void*),
-			ObjectsArrayLayout.MaxElementsOffset + sizeof(void*),
-			ObjectsArrayLayout.NumElementsOffset + sizeof(int),
-			ObjectsArrayLayout.MaxChunksOffset + sizeof(int),
-			ObjectsArrayLayout.NumChunksOffset + sizeof(int)
-		});
+    const auto &ObjectsArrayLayout = Off::FUObjectArray::ChunkedFixedLayout;
+    const int32 ObjectArraySize =
+        std::max({ObjectsArrayLayout.ObjectsOffset + sizeof(void *),
+                  ObjectsArrayLayout.MaxElementsOffset + sizeof(void *),
+                  ObjectsArrayLayout.NumElementsOffset + sizeof(int),
+                  ObjectsArrayLayout.MaxChunksOffset + sizeof(int),
+                  ObjectsArrayLayout.NumChunksOffset + sizeof(int)});
 #define max(A, B) (A > B ? A : B)
 
-		// Start class 'TUObjectArray'
-		PredefinedStruct TUObjectArray = PredefinedStruct{
-			.UniqueName = "TUObjectArray", .Size = ObjectArraySize, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-		};
+    // Start class 'TUObjectArray'
+    PredefinedStruct TUObjectArray =
+        PredefinedStruct{.UniqueName = "TUObjectArray",
+                         .Size = ObjectArraySize,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = true,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		TUObjectArray.Properties =
-		{
-			/* Static members of TUObjectArray */
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptPtr = " + DecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr int32", .Name = "ElementsPerChunk", .Offset = 0x0, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = std::format("0x{:X}", Off::InSDK::ObjArray::ChunkSize)
-			},
+    TUObjectArray.Properties = {
+        /* Static members of TUObjectArray */
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptPtr = " +
+                                  DecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "constexpr int32",
+                         .Name = "ElementsPerChunk",
+                         .Offset = 0x0,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue = std::format(
+                             "0x{:X}", Off::InSDK::ObjArray::ChunkSize)},
 
-			/* Non-static members of TUObjectArray */
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "struct FUObjectItem**", .Name = "Objects", .Offset = ObjectsArrayLayout.ObjectsOffset, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "MaxElements", .Offset = ObjectsArrayLayout.MaxElementsOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "NumElements", .Offset = ObjectsArrayLayout.NumElementsOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "MaxChunks", .Offset = ObjectsArrayLayout.MaxChunksOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "NumChunks", .Offset = ObjectsArrayLayout.NumChunksOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+        /* Non-static members of TUObjectArray */
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "struct FUObjectItem**",
+                         .Name = "Objects",
+                         .Offset = ObjectsArrayLayout.ObjectsOffset,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "MaxElements",
+                         .Offset = ObjectsArrayLayout.MaxElementsOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "NumElements",
+                         .Offset = ObjectsArrayLayout.NumElementsOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "MaxChunks",
+                         .Offset = ObjectsArrayLayout.MaxChunksOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "NumChunks",
+                         .Offset = ObjectsArrayLayout.NumChunksOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		TUObjectArray.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "inline int32", .NameWithParams = "Num()", .Body =
-R"({
+    TUObjectArray.Functions = {
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "inline int32",
+                           .NameWithParams = "Num()",
+                           .Body =
+                               R"({
 	return NumElements;
 }
-)",				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "FUObjectItem**", .NameWithParams = "GetDecrytedObjPtr()", .Body =
-R"({
+)",
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "FUObjectItem**",
+                           .NameWithParams = "GetDecrytedObjPtr()",
+                           .Body =
+                               R"({
 	return reinterpret_cast<FUObjectItem**>(DecryptPtr(Objects));
 }
-)",				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "inline class UObject*", .NameWithParams = "GetByIndex(const int32 Index)", .Body =
-R"({
+)",
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "inline class UObject*",
+                           .NameWithParams = "GetByIndex(const int32 Index)",
+                           .Body =
+                               R"({
 	const int32 ChunkIndex = Index / ElementsPerChunk;
 	const int32 InChunkIdx = Index % ElementsPerChunk;
 	
@@ -5066,20 +6305,21 @@ R"({
 	
 	return ChunkPtr[InChunkIdx].Object;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
-		SortMembers(TUObjectArray.Properties);
-		GenerateStruct(&TUObjectArray, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
-	// End class 'TUObjectArray'
+    SortMembers(TUObjectArray.Properties);
+    GenerateStruct(&TUObjectArray, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+  }
+  // End class 'TUObjectArray'
 
-
-
-	/* TUObjectArrayWrapper so InitGObjects() doesn't need to be called manually anymore */
-	// Start class 'TUObjectArrayWrapper'
-	BasicHpp << R"(
+  /* TUObjectArrayWrapper so InitGObjects() doesn't need to be called manually
+   * anymore */
+  // Start class 'TUObjectArrayWrapper'
+  BasicHpp << R"(
 class TUObjectArrayWrapper
 {
 private:
@@ -5105,15 +6345,15 @@ private:
 	}
 
 public:)";
-	if constexpr (Settings::CppGenerator::bAddManualOverrideOptions)
-	{
-	BasicHpp << R"(
+  if constexpr (Settings::CppGenerator::bAddManualOverrideOptions) {
+    BasicHpp << R"(
 	inline void InitManually(void* GObjectsAddressParameter)
 	{
 		GObjectsAddress = GObjectsAddressParameter;
 	}
-)"; }
-	BasicHpp << R"(
+)";
+  }
+  BasicHpp << R"(
 	inline class TUObjectArray* operator->()
 	{
 		if (!GObjectsAddress) [[unlikely]]
@@ -5144,106 +6384,178 @@ public:)";
 	}
 };
 )";
-	// End class 'TUObjectArrayWrapper'
+  // End class 'TUObjectArrayWrapper'
 
+  /* struct FStringData */
+  PredefinedStruct FStringData = PredefinedStruct{.UniqueName = "FStringData",
+                                                  .Size = 0x800,
+                                                  .Alignment = 0x2,
+                                                  .bUseExplictAlignment = false,
+                                                  .bIsFinal = true,
+                                                  .bIsClass = false,
+                                                  .bIsUnion = true,
+                                                  .Super = nullptr};
 
+  FStringData.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "char",
+                       .Name = "AnsiName",
+                       .Offset = 0x00,
+                       .Size = sizeof(char),
+                       .ArrayDim = 0x400,
+                       .Alignment = alignof(char),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "TCHAR",
+                       .Name = "WideName",
+                       .Offset = 0x0,
+                       .Size = sizeof(TCHAR),
+                       .ArrayDim = 0x400,
+                       .Alignment = alignof(TCHAR),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	/* struct FStringData */
-	PredefinedStruct FStringData = PredefinedStruct{
-		.UniqueName = "FStringData", .Size = 0x800, .Alignment = 0x2, .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = false, .bIsUnion = true, .Super = nullptr
-	};
-
-	FStringData.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "char", .Name = "AnsiName", .Offset = 0x00, .Size = sizeof(char), .ArrayDim = 0x400, .Alignment = alignof(char),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "TCHAR", .Name = "WideName", .Offset = 0x0, .Size = sizeof(TCHAR), .ArrayDim = 0x400, .Alignment = alignof(TCHAR),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
-
-	constexpr const char* DefaultNameEntryDecryption = R"([](uint8* RawEntryPtr) -> uint8*
+  constexpr const char *DefaultNameEntryDecryption =
+      R"([](uint8* RawEntryPtr) -> uint8*
 	{
 		return RawEntryPtr;
 	})";
 
-	constexpr const char* DefaultNameStringDecryption = R"([](std::string Decoded) -> std::string
+  constexpr const char *DefaultNameStringDecryption =
+      R"([](std::string Decoded) -> std::string
 	{
 		return Decoded;
 	})";
 
-	constexpr const char* DefaultNameArrayDecryption = R"([](uintptr_t EncryptedNameArrayData) -> uintptr_t
+  constexpr const char *DefaultNameArrayDecryption =
+      R"([](uintptr_t EncryptedNameArrayData) -> uintptr_t
 	{
 		return EncryptedNameArrayData;
 	})";
 
-	constexpr const char* DefaultNamePoolDecryption = R"([](uintptr_t EncryptedNamePoolData) -> uintptr_t
+  constexpr const char *DefaultNamePoolDecryption =
+      R"([](uintptr_t EncryptedNamePoolData) -> uintptr_t
 	{
 		return EncryptedNamePoolData;
 	})";
 
-	std::string NameEntryDecryptionStrToUse  = NameArray::NameEntryDecryptionLambdaStr.empty()  ? DefaultNameEntryDecryption  : PrettyPrintCapturedLambda(std::move(NameArray::NameEntryDecryptionLambdaStr));
-	std::string NameStringDecryptionStrToUse = NameArray::NameStringDecryptionLambdaStr.empty() ? DefaultNameStringDecryption : PrettyPrintCapturedLambda(std::move(NameArray::NameStringDecryptionLambdaStr));
-	std::string NameArrayDecryptionStrToUse  = NameArray::NameArrayDecryptionLambdaStr.empty()  ? DefaultNameArrayDecryption  : PrettyPrintCapturedLambda(std::move(NameArray::NameArrayDecryptionLambdaStr));
-	std::string NamePoolDecryptionStrToUse   = NameArray::NamePoolDecryptionLambdaStr.empty()   ? DefaultNamePoolDecryption   : PrettyPrintCapturedLambda(std::move(NameArray::NamePoolDecryptionLambdaStr));
+  std::string NameEntryDecryptionStrToUse =
+      NameArray::NameEntryDecryptionLambdaStr.empty()
+          ? DefaultNameEntryDecryption
+          : PrettyPrintCapturedLambda(
+                std::move(NameArray::NameEntryDecryptionLambdaStr));
+  std::string NameStringDecryptionStrToUse =
+      NameArray::NameStringDecryptionLambdaStr.empty()
+          ? DefaultNameStringDecryption
+          : PrettyPrintCapturedLambda(
+                std::move(NameArray::NameStringDecryptionLambdaStr));
+  std::string NameArrayDecryptionStrToUse =
+      NameArray::NameArrayDecryptionLambdaStr.empty()
+          ? DefaultNameArrayDecryption
+          : PrettyPrintCapturedLambda(
+                std::move(NameArray::NameArrayDecryptionLambdaStr));
+  std::string NamePoolDecryptionStrToUse =
+      NameArray::NamePoolDecryptionLambdaStr.empty()
+          ? DefaultNamePoolDecryption
+          : PrettyPrintCapturedLambda(
+                std::move(NameArray::NamePoolDecryptionLambdaStr));
 
-	if (Off::InSDK::Name::AppendNameToString == 0x0 && !Settings::Internal::bUseNamePool)
-	{
-		/* struct FNameEntry */
-		PredefinedStruct FNameEntry = PredefinedStruct{
-			.UniqueName = "FNameEntry", .Size = Off::FNameEntry::NameArray::StringOffset + 0x800, .Alignment = 0x4, .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-		};
+  if (Off::InSDK::Name::AppendNameToString == 0x0 &&
+      !Settings::Internal::bUseNamePool) {
+    /* struct FNameEntry */
+    PredefinedStruct FNameEntry = PredefinedStruct{
+        .UniqueName = "FNameEntry",
+        .Size = Off::FNameEntry::NameArray::StringOffset + 0x800,
+        .Alignment = 0x4,
+        .bUseExplictAlignment = false,
+        .bIsFinal = true,
+        .bIsClass = false,
+        .bIsUnion = false,
+        .Super = nullptr};
 
-		FNameEntry.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptName = " + NameEntryDecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptString = " + NameStringDecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr int32", .Name = "NameWideMask", .Offset = 0x0, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "0x1"
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "NameIndex", .Offset = Off::FNameEntry::NameArray::IndexOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "union FStringData", .Name = "Name", .Offset = Off::FNameEntry::NameArray::StringOffset, .Size = 0x800, .ArrayDim = 0x1, .Alignment = 0x2,
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+    FNameEntry.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptName = " +
+                                  NameEntryDecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptString = " +
+                                  NameStringDecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "constexpr int32",
+                         .Name = "NameWideMask",
+                         .Offset = 0x0,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue = "0x1"},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "NameIndex",
+                         .Offset = Off::FNameEntry::NameArray::IndexOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "union FStringData",
+                         .Name = "Name",
+                         .Offset = Off::FNameEntry::NameArray::StringOffset,
+                         .Size = 0x800,
+                         .ArrayDim = 0x1,
+                         .Alignment = 0x2,
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		SortMembers(FNameEntry.Properties);
+    SortMembers(FNameEntry.Properties);
 
-		FNameEntry.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "bool", .NameWithParams = "IsWide()", .Body =
-R"({
+    FNameEntry.Functions = {
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "bool",
+                           .NameWithParams = "IsWide()",
+                           .Body =
+                               R"({
 	return (NameIndex & NameWideMask);
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "std::string", .NameWithParams = "GetString()", .Body =
-R"({
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "std::string",
+                           .NameWithParams = "GetString()",
+                           .Body =
+                               R"({
 	const auto* Self = reinterpret_cast<const FNameEntry*>(DecryptName(reinterpret_cast<uint8*>(const_cast<FNameEntry*>(this))));
 	if (Self->NameIndex & NameWideMask)
 		return UC::TCharToUtf8(Self->Name.WideName, std::char_traits<TCHAR>::length(Self->Name.WideName));
@@ -5252,68 +6564,119 @@ R"({
 	std::string Out = Self->Name.AnsiName;
 	return DecryptString(std::move(Out));
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
-		const int32 ChunkTableSize = Off::NameArray::NumElements / sizeof(void*);
-		const int32 ChunkTableSizeBytes = ChunkTableSize * sizeof(void*);
+    const int32 ChunkTableSize = Off::NameArray::NumElements / sizeof(void *);
+    const int32 ChunkTableSizeBytes = ChunkTableSize * sizeof(void *);
 
-		PredefinedStruct TNameEntryArray = PredefinedStruct{
-			.UniqueName = "TNameEntryArray", .Size = (ChunkTableSizeBytes + (int)sizeof(void*)), .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-		};
+    PredefinedStruct TNameEntryArray =
+        PredefinedStruct{.UniqueName = "TNameEntryArray",
+                         .Size = (ChunkTableSizeBytes + (int)sizeof(void *)),
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = true,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		/* class TNameEntryArray */
-		TNameEntryArray.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptNameArray = " + NameArrayDecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr uint32", .Name = "ChunkTableSize", .Offset = 0x0, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = std::format("0x{:04X}", ChunkTableSize)
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr uint32", .Name = "NumElementsPerChunk", .Offset = 0x0, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "0x4000"
-			},
+    /* class TNameEntryArray */
+    TNameEntryArray.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptNameArray = " +
+                                  NameArrayDecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "constexpr uint32",
+                         .Name = "ChunkTableSize",
+                         .Offset = 0x0,
+                         .Size = sizeof(uint32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint32),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue =
+                             std::format("0x{:04X}", ChunkTableSize)},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "constexpr uint32",
+                         .Name = "NumElementsPerChunk",
+                         .Offset = 0x0,
+                         .Size = sizeof(uint32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint32),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue = "0x4000"},
 
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "FNameEntry**", .Name = "Chunks", .Offset = 0x0, .Size = ChunkTableSizeBytes, .ArrayDim = ChunkTableSize, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF,
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "NumElements", .Offset = (ChunkTableSizeBytes + 0x0), .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "NumChunks", .Offset = (ChunkTableSizeBytes + 0x4), .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+        PredefinedMember{
+            .Comment = "NOT AUTO-GENERATED PROPERTY",
+            .Type = "FNameEntry**",
+            .Name = "Chunks",
+            .Offset = 0x0,
+            .Size = ChunkTableSizeBytes,
+            .ArrayDim = ChunkTableSize,
+            .Alignment = alignof(void *),
+            .bIsStatic = false,
+            .bIsZeroSizeMember = false,
+            .bIsBitField = false,
+            .BitIndex = 0xFF,
+        },
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "NumElements",
+                         .Offset = (ChunkTableSizeBytes + 0x0),
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "NumChunks",
+                         .Offset = (ChunkTableSizeBytes + 0x4),
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		TNameEntryArray.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "bool", .NameWithParams = "IsValidIndex(int32 Index, int32 ChunkIdx, int32 InChunkIdx)", .Body =
-R"({
+    TNameEntryArray.Functions = {
+        PredefinedFunction{
+            .CustomComment = "",
+            .ReturnType = "bool",
+            .NameWithParams =
+                "IsValidIndex(int32 Index, int32 ChunkIdx, int32 InChunkIdx)",
+            .Body =
+                R"({
 	return Index >= 0 && Index < NumElements;
 }
 )",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "FNameEntry*", .NameWithParams = "GetEntryByIndex(int32 Index)", .Body =
-R"({
+            .bIsStatic = false,
+            .bIsConst = true,
+            .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "FNameEntry*",
+                           .NameWithParams = "GetEntryByIndex(int32 Index)",
+                           .Body =
+                               R"({
 	const int32 ChunkIdx = Index / NumElementsPerChunk;
 	const int32 InChunk  = Index % NumElementsPerChunk;
 
@@ -5322,142 +6685,219 @@ R"({
 
 	return Chunks[ChunkIdx][InChunk];
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
-		GenerateStruct(&FStringData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-		GenerateStruct(&FNameEntry, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-		GenerateStruct(&TNameEntryArray, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
-	else if (Off::InSDK::Name::AppendNameToString == 0x0 && Settings::Internal::bUseNamePool)
-	{
-		/* struct FNumberedData */
-		const int32 FNumberedDataSize = Settings::Internal::bUseCasePreservingName ? 0xA : 0x8;
+    GenerateStruct(&FStringData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+    GenerateStruct(&FNameEntry, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+    GenerateStruct(&TNameEntryArray, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+  } else if (Off::InSDK::Name::AppendNameToString == 0x0 &&
+             Settings::Internal::bUseNamePool) {
+    /* struct FNumberedData */
+    const int32 FNumberedDataSize =
+        Settings::Internal::bUseCasePreservingName ? 0xA : 0x8;
 
-		PredefinedStruct FNumberedData = PredefinedStruct{
-			.UniqueName = "FNumberedData", .Size = FNumberedDataSize, .Alignment = 0x1, .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-		};
+    PredefinedStruct FNumberedData =
+        PredefinedStruct{.UniqueName = "FNumberedData",
+                         .Size = FNumberedDataSize,
+                         .Alignment = 0x1,
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = false,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		const int32 FNumberedDataInitialOffset = Settings::Internal::bUseCasePreservingName ? 0x2 : 0x0;
+    const int32 FNumberedDataInitialOffset =
+        Settings::Internal::bUseCasePreservingName ? 0x2 : 0x0;
 
-		/* Use int32/uint32 directly (was uint8[4] + reinterpret_cast). The previous form did
-		 * pointer-to-int truncation which clang rejects; this also avoids strict-aliasing UB. */
-		FNumberedData.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "int32", .Name = "Id", .Offset = FNumberedDataInitialOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint32", .Name = "Number", .Offset = FNumberedDataInitialOffset + 0x4, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			}
-		};
+    /* Use int32/uint32 directly (was uint8[4] + reinterpret_cast). The previous
+     * form did pointer-to-int truncation which clang rejects; this also avoids
+     * strict-aliasing UB. */
+    FNumberedData.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "Id",
+                         .Offset = FNumberedDataInitialOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint32",
+                         .Name = "Number",
+                         .Offset = FNumberedDataInitialOffset + 0x4,
+                         .Size = sizeof(uint32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF}};
 
-		FNumberedData.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "int32", .NameWithParams = "GetTypedId()", .Body =
-R"({
+    FNumberedData.Functions = {
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "int32",
+                           .NameWithParams = "GetTypedId()",
+                           .Body =
+                               R"({
 	return Id;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "uint32", .NameWithParams = "GetNumber()", .Body =
-R"({
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "uint32",
+                           .NameWithParams = "GetNumber()",
+                           .Body =
+                               R"({
 	return Number;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
+    if (Settings::Internal::bUseOutlineNumberName) {
+      FStringData.Properties.push_back(
+          PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                           .Type = "FNumberedData",
+                           .Name = "AnsiName",
+                           .Offset = 0x10,
+                           .Size = FNumberedDataSize,
+                           .ArrayDim = 0x400,
+                           .Alignment = alignof(char),
+                           .bIsStatic = false,
+                           .bIsZeroSizeMember = false,
+                           .bIsBitField = false,
+                           .BitIndex = 0xFF});
+    }
 
-		if (Settings::Internal::bUseOutlineNumberName)
-		{
-			FStringData.Properties.push_back(
-				PredefinedMember{
-					.Comment = "NOT AUTO-GENERATED PROPERTY",
-					.Type = "FNumberedData", .Name = "AnsiName", .Offset = 0x10, .Size = FNumberedDataSize, .ArrayDim = 0x400, .Alignment = alignof(char),
-					.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-				}
-			);
-		}
+    /* struct FNameEntryHeader */
+    const int32 FNameEntryHeaderSize = Off::FNameEntry::NamePool::StringOffset -
+                                       Off::FNameEntry::NamePool::HeaderOffset;
 
+    PredefinedStruct FNameEntryHeader =
+        PredefinedStruct{.UniqueName = "FNameEntryHeader",
+                         .Size = FNameEntryHeaderSize,
+                         .Alignment = 0x2,
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = false,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		/* struct FNameEntryHeader */
-		const int32 FNameEntryHeaderSize = Off::FNameEntry::NamePool::StringOffset - Off::FNameEntry::NamePool::HeaderOffset;
+    const uint8 LenBitCount =
+        Settings::Internal::bUseCasePreservingName ? 15 : 10;
+    const uint8 LenBitOffset =
+        Settings::Internal::bUseCasePreservingName ? 1 : 6;
 
-		PredefinedStruct FNameEntryHeader = PredefinedStruct{
-			.UniqueName = "FNameEntryHeader", .Size = FNameEntryHeaderSize, .Alignment = 0x2, .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-		};
+    FNameEntryHeader.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint16",
+                         .Name = "bIsWide",
+                         .Offset = 0x0,
+                         .Size = sizeof(uint16),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint16),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = true,
+                         .BitIndex = 0x0,
+                         .BitCount = 1},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint16",
+                         .Name = "Len",
+                         .Offset = 0x0,
+                         .Size = sizeof(uint16),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint16),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = true,
+                         .BitIndex = LenBitOffset,
+                         .BitCount = LenBitCount}};
 
-		const uint8 LenBitCount = Settings::Internal::bUseCasePreservingName ? 15 : 10;
-		const uint8 LenBitOffset = Settings::Internal::bUseCasePreservingName ? 1 : 6;
+    /* struct FNameEntry */
+    PredefinedStruct FNameEntry = PredefinedStruct{
+        .UniqueName = "FNameEntry",
+        .Size = Off::FNameEntry::NamePool::StringOffset + 0x800,
+        .Alignment = 0x2,
+        .bUseExplictAlignment = false,
+        .bIsFinal = true,
+        .bIsClass = false,
+        .bIsUnion = false,
+        .Super = nullptr};
 
-		FNameEntryHeader.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint16", .Name = "bIsWide", .Offset = 0x0, .Size = sizeof(uint16), .ArrayDim = 0x1, .Alignment = alignof(uint16),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = true, .BitIndex = 0x0, .BitCount = 1
-			},
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint16", .Name = "Len", .Offset = 0x0, .Size = sizeof(uint16), .ArrayDim = 0x1, .Alignment = alignof(uint16),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = true, .BitIndex = LenBitOffset, .BitCount = LenBitCount
-			}
-		};
+    FNameEntry.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptName = " +
+                                  NameEntryDecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptString = " +
+                                  NameStringDecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "struct FNameEntryHeader",
+                         .Name = "Header",
+                         .Offset = Off::FNameEntry::NamePool::HeaderOffset,
+                         .Size = FNameEntryHeaderSize,
+                         .ArrayDim = 0x1,
+                         .Alignment = 0x2,
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "union FStringData",
+                         .Name = "Name",
+                         .Offset = Off::FNameEntry::NamePool::HeaderOffset +
+                                   FNameEntryHeaderSize,
+                         .Size = 0x800,
+                         .ArrayDim = 0x1,
+                         .Alignment = 0x2,
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-
-		/* struct FNameEntry */
-		PredefinedStruct FNameEntry = PredefinedStruct{
-			.UniqueName = "FNameEntry", .Size = Off::FNameEntry::NamePool::StringOffset + 0x800, .Alignment = 0x2, .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-		};
-
-		FNameEntry.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptName = " + NameEntryDecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptString = " + NameStringDecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "struct FNameEntryHeader", .Name = "Header", .Offset = Off::FNameEntry::NamePool::HeaderOffset, .Size = FNameEntryHeaderSize, .ArrayDim = 0x1, .Alignment = 0x2,
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "union FStringData", .Name = "Name", .Offset = Off::FNameEntry::NamePool::HeaderOffset + FNameEntryHeaderSize, .Size = 0x800, .ArrayDim = 0x1, .Alignment = 0x2,
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
-
-		FNameEntry.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "bool", .NameWithParams = "IsWide()", .Body =
-R"({
+    FNameEntry.Functions = {
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "bool",
+                           .NameWithParams = "IsWide()",
+                           .Body =
+                               R"({
 	return Header.bIsWide;
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "std::string", .NameWithParams = "GetString()", .Body =
-R"({
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "std::string",
+                           .NameWithParams = "GetString()",
+                           .Body =
+                               R"({
 	const auto* Self = reinterpret_cast<const FNameEntry*>(DecryptName(reinterpret_cast<uint8*>(const_cast<FNameEntry*>(this))));
 	// Wide path: no DecryptString. The hook is for narrow byte XOR; wide encryption
 	// (no known shipping game does this) would need UTF-16-aware math, not a byte hook.
@@ -5469,72 +6909,133 @@ R"({
 	std::string Out(Self->Name.AnsiName, Self->Header.Len);
 	return DecryptString(std::move(Out));
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
-		constexpr int32 SizeOfChunkPtrs = 0x2000 * sizeof(void*);
+    constexpr int32 SizeOfChunkPtrs = 0x2000 * sizeof(void *);
 
-		/* class FNamePool */
-		PredefinedStruct FNamePool = PredefinedStruct{
-			.UniqueName = "FNamePool", .Size = Off::NameArray::ChunksStart + SizeOfChunkPtrs, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-		};
+    /* class FNamePool */
+    PredefinedStruct FNamePool =
+        PredefinedStruct{.UniqueName = "FNamePool",
+                         .Size = Off::NameArray::ChunksStart + SizeOfChunkPtrs,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = true,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		FNamePool.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = ("static constexpr auto DecryptNamePool = " + NamePoolDecryptionStrToUse), .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr uint32", .Name = "FNameEntryStride", .Offset = 0x0, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = std::format("0x{:04X}", Off::InSDK::NameArray::FNameEntryStride)
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr uint32", .Name = "FNameBlockOffsetBits", .Offset = 0x0, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = std::format("0x{:04X}", Off::InSDK::NameArray::FNamePoolBlockOffsetBits)
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "constexpr uint32", .Name = "FNameBlockOffsets", .Offset = 0x0, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "1 << FNameBlockOffsetBits"
-			},
+    FNamePool.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = ("static constexpr auto DecryptNamePool = " +
+                                  NamePoolDecryptionStrToUse),
+                         .Offset = 0x0,
+                         .Size = 0x0,
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = true,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{
+            .Comment = "NOT AUTO-GENERATED PROPERTY",
+            .Type = "constexpr uint32",
+            .Name = "FNameEntryStride",
+            .Offset = 0x0,
+            .Size = sizeof(uint32),
+            .ArrayDim = 0x1,
+            .Alignment = alignof(uint32),
+            .bIsStatic = true,
+            .bIsZeroSizeMember = false,
+            .bIsBitField = false,
+            .BitIndex = 0xFF,
+            .DefaultValue = std::format(
+                "0x{:04X}", Off::InSDK::NameArray::FNameEntryStride)},
+        PredefinedMember{
+            .Comment = "NOT AUTO-GENERATED PROPERTY",
+            .Type = "constexpr uint32",
+            .Name = "FNameBlockOffsetBits",
+            .Offset = 0x0,
+            .Size = sizeof(uint32),
+            .ArrayDim = 0x1,
+            .Alignment = alignof(uint32),
+            .bIsStatic = true,
+            .bIsZeroSizeMember = false,
+            .bIsBitField = false,
+            .BitIndex = 0xFF,
+            .DefaultValue = std::format(
+                "0x{:04X}", Off::InSDK::NameArray::FNamePoolBlockOffsetBits)},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "constexpr uint32",
+                         .Name = "FNameBlockOffsets",
+                         .Offset = 0x0,
+                         .Size = sizeof(uint32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint32),
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue = "1 << FNameBlockOffsetBits"},
 
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint32", .Name = "CurrentBlock", .Offset = Off::NameArray::MaxChunkIndex, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF,
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint32", .Name = "CurrentByteCursor", .Offset = Off::NameArray::ByteCursor, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "uint8*", .Name = "Blocks", .Offset = Off::NameArray::ChunksStart, .Size = SizeOfChunkPtrs, .ArrayDim = 0x2000, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+        PredefinedMember{
+            .Comment = "NOT AUTO-GENERATED PROPERTY",
+            .Type = "uint32",
+            .Name = "CurrentBlock",
+            .Offset = Off::NameArray::MaxChunkIndex,
+            .Size = sizeof(uint32),
+            .ArrayDim = 0x1,
+            .Alignment = alignof(uint32),
+            .bIsStatic = false,
+            .bIsZeroSizeMember = false,
+            .bIsBitField = false,
+            .BitIndex = 0xFF,
+        },
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint32",
+                         .Name = "CurrentByteCursor",
+                         .Offset = Off::NameArray::ByteCursor,
+                         .Size = sizeof(uint32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(uint32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "uint8*",
+                         .Name = "Blocks",
+                         .Offset = Off::NameArray::ChunksStart,
+                         .Size = SizeOfChunkPtrs,
+                         .ArrayDim = 0x2000,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		FNamePool.Functions =
-		{
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "bool", .NameWithParams = "IsValidIndex(int32 Index, int32 ChunkIdx, int32 InChunkIdx)", .Body =
-R"({
+    FNamePool.Functions = {
+        PredefinedFunction{
+            .CustomComment = "",
+            .ReturnType = "bool",
+            .NameWithParams =
+                "IsValidIndex(int32 Index, int32 ChunkIdx, int32 InChunkIdx)",
+            .Body =
+                R"({
 	return ChunkIdx <= CurrentBlock && !(ChunkIdx == CurrentBlock && InChunkIdx > CurrentByteCursor);
 }
 )",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-			PredefinedFunction {
-				.CustomComment = "",
-				.ReturnType = "FNameEntry*", .NameWithParams = "GetEntryByIndex(int32 Index)", .Body =
-R"({
+            .bIsStatic = false,
+            .bIsConst = true,
+            .bIsBodyInline = true},
+        PredefinedFunction{.CustomComment = "",
+                           .ReturnType = "FNameEntry*",
+                           .NameWithParams = "GetEntryByIndex(int32 Index)",
+                           .Body =
+                               R"({
 	const int32 ChunkIdx = Index >> FNameBlockOffsetBits;
 	const int32 InChunk = (Index & (FNameBlockOffsets - 1));
 
@@ -5543,119 +7044,218 @@ R"({
 
 	return reinterpret_cast<FNameEntry*>(Blocks[ChunkIdx] + (InChunk * FNameEntryStride));
 })",
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-			},
-		};
+                           .bIsStatic = false,
+                           .bIsConst = true,
+                           .bIsBodyInline = true},
+    };
 
-		GenerateStruct(&FNumberedData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-		GenerateStruct(&FNameEntryHeader, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-		GenerateStruct(&FStringData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-		GenerateStruct(&FNameEntry, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-		GenerateStruct(&FNamePool, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
+    GenerateStruct(&FNumberedData, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+    GenerateStruct(&FNameEntryHeader, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+    GenerateStruct(&FStringData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+    GenerateStruct(&FNameEntry, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+    GenerateStruct(&FNamePool, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  }
 
+  /* class FName */
+  PredefinedStruct FName = PredefinedStruct{.UniqueName = "FName",
+                                            .Size = Off::InSDK::Name::FNameSize,
+                                            .Alignment = alignof(int32),
+                                            .bUseExplictAlignment = false,
+                                            .bIsFinal = true,
+                                            .bIsClass = true,
+                                            .bIsUnion = false,
+                                            .Super = nullptr};
 
-	/* class FName */
-	PredefinedStruct FName = PredefinedStruct{
-		.UniqueName = "FName", .Size = Off::InSDK::Name::FNameSize, .Alignment = alignof(int32), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  std::string NameArrayType =
+      Off::InSDK::Name::AppendNameToString == 0
+          ? Settings::Internal::bUseNamePool ? "FNamePool*" : "TNameEntryArray*"
+          : "void*";
+  std::string NameArrayName =
+      Off::InSDK::Name::AppendNameToString == 0 ? "GNames" : "AppendString";
 
-	std::string NameArrayType = Off::InSDK::Name::AppendNameToString == 0 ? Settings::Internal::bUseNamePool ? "FNamePool*" : "TNameEntryArray*" : "void*";
-	std::string NameArrayName = Off::InSDK::Name::AppendNameToString == 0 ? "GNames" : "AppendString";
+  FName.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "inline " + NameArrayType,
+                       .Name = NameArrayName,
+                       .Offset = 0x0,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = true,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF,
+                       .DefaultValue = "nullptr"},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "ComparisonIndex",
+                       .Offset = 0x0,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF,
+                       .DefaultValue = "0x0"},
+  };
 
-	FName.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "inline " + NameArrayType, .Name = NameArrayName, .Offset = 0x0, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "nullptr"
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "ComparisonIndex", .Offset = 0x0, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "0x0"
-		},
-	};
+  if (Off::InSDK::Name::bIsAppendStringInlinedAndUsed) {
+    FName.Properties.push_back(
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "inline void*",
+                         .Name = "GetNameEntryFromName",
+                         .Offset = 0x0,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = 0x4,
+                         .bIsStatic = true,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue = "nullptr"});
+  }
 
-	if (Off::InSDK::Name::bIsAppendStringInlinedAndUsed)
-	{
-		FName.Properties.push_back(
-			PredefinedMember{
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "inline void*", .Name = "GetNameEntryFromName", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = 0x4,
-			.bIsStatic = true, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "nullptr"
-			}
-		);
-	}
+  /* Add an error message to FName if ToString is used */
+  if (!Off::InSDK::Name::bIsUsingAppendStringOverToString) {
+    FName.Properties.insert(
+        FName.Properties.begin(),
+        {
+            PredefinedMember{
+                .Comment = "",
+                .Type = "/*  Unlike FMemory::AppendString, FName::ToString "
+                        "allocates memory every time it is used.  */",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x0,
+                .ArrayDim = 0x1,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF},
+            PredefinedMember{
+                .Comment = "",
+                .Type = "/*  This allocation needs to be freed using UE's "
+                        "FMemory::Free function.                   */",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x0,
+                .ArrayDim = 0x1,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF},
+            PredefinedMember{
+                .Comment = "",
+                .Type = "/*  Inside of 'FName::GetRawString':                  "
+                        "                                     */",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x0,
+                .ArrayDim = 0x1,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF},
+            PredefinedMember{
+                .Comment = "",
+                .Type = "/*  1. Change \"thread_local FAllocatedString "
+                        "TempString(1024);\" to \"FString TempString;\"   */",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x0,
+                .ArrayDim = 0x1,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF},
+            PredefinedMember{
+                .Comment = "",
+                .Type = "/*  2. Add a \"Free\" function to FString that calls "
+                        "FMemory::Free(Data);                    */",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x0,
+                .ArrayDim = 0x1,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF},
+            PredefinedMember{
+                .Comment = "",
+                .Type = "/*  3. Replace \"TempString.Clear();\" with "
+                        "\"TempString.Free();\"                             */",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x0,
+                .ArrayDim = 0x1,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF},
+            PredefinedMember{
+                .Comment = "Free your allocation with FMemory::Free!",
+                .Type = "static_assert(false, \"FName::ToString causes "
+                        "memory-leak. Read comment above!\")",
+                .Name = NameArrayName,
+                .Offset = 0x0,
+                .Size = 0x4,
+                .ArrayDim = 0x0,
+                .Alignment = 0x4,
+                .bIsStatic = true,
+                .bIsZeroSizeMember = true,
+                .bIsBitField = false,
+                .BitIndex = 0xFF,
+                .DefaultValue = "nullptr"},
+        });
+  }
 
-	/* Add an error message to FName if ToString is used */
-	if (!Off::InSDK::Name::bIsUsingAppendStringOverToString)
-	{
-		FName.Properties.insert(FName.Properties.begin(), {
-			PredefinedMember {
-				.Comment = "",
-				.Type = "/*  Unlike FMemory::AppendString, FName::ToString allocates memory every time it is used.  */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "",
-				.Type = "/*  This allocation needs to be freed using UE's FMemory::Free function.                   */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "",
-				.Type = "/*  Inside of 'FName::GetRawString':                                                       */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "",
-				.Type = "/*  1. Change \"thread_local FAllocatedString TempString(1024);\" to \"FString TempString;\"   */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "",
-				.Type = "/*  2. Add a \"Free\" function to FString that calls FMemory::Free(Data);                    */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "",
-				.Type = "/*  3. Replace \"TempString.Clear();\" with \"TempString.Free();\"                             */", .Name = NameArrayName, .Offset = 0x0, .Size = 0x0, .ArrayDim = 0x1, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-			},
-			PredefinedMember {
-				.Comment = "Free your allocation with FMemory::Free!",
-				.Type = "static_assert(false, \"FName::ToString causes memory-leak. Read comment above!\")", .Name = NameArrayName, .Offset = 0x0, .Size = 0x4, .ArrayDim = 0x0, .Alignment = 0x4,
-				.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "nullptr"
-			},
-		});
-	}
+  if (!Settings::Internal::bUseOutlineNumberName) {
+    FName.Properties.push_back(PredefinedMember{
+        .Comment = "NOT AUTO-GENERATED PROPERTY",
+        .Type = (Settings::Internal::bUseNamePool ? "uint32" : "int32"),
+        .Name = "Number",
+        .Offset = Off::FName::Number,
+        .Size = sizeof(int32),
+        .ArrayDim = 0x1,
+        .Alignment = alignof(int32),
+        .bIsStatic = false,
+        .bIsZeroSizeMember = false,
+        .bIsBitField = false,
+        .BitIndex = 0xFF,
+        .DefaultValue = "0x0"});
+  }
 
-	if (!Settings::Internal::bUseOutlineNumberName)
-	{
-		FName.Properties.push_back(PredefinedMember{
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = (Settings::Internal::bUseNamePool ? "uint32" : "int32"), .Name = "Number", .Offset = Off::FName::Number, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "0x0"
-			}
-		);
-	}
+  if (Settings::Internal::bUseCasePreservingName) {
+    const int32 DisplayIndexOffset = Off::FName::Number == 4 ? 0x8 : 0x4;
 
-	if (Settings::Internal::bUseCasePreservingName)
-	{
-		const int32 DisplayIndexOffset = Off::FName::Number == 4 ? 0x8 : 0x4;
+    FName.Properties.push_back(
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "int32",
+                         .Name = "DisplayIndex",
+                         .Offset = DisplayIndexOffset,
+                         .Size = sizeof(int32),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(int32),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF,
+                         .DefaultValue = "0x0"});
+  }
 
-		FName.Properties.push_back(PredefinedMember{
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "DisplayIndex", .Offset = DisplayIndexOffset, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF, .DefaultValue = "0x0"
-			}
-		);
-	}
+  SortMembers(FName.Properties);
 
-	SortMembers(FName.Properties);
-
-	std::string GetRawStringWithAppendString = std::format(
-		R"({{
+  std::string GetRawStringWithAppendString = std::format(
+      R"({{
 	TCHAR buffer[1024];
     FString TempString(buffer, 0, 1024);
 
@@ -5666,10 +7266,11 @@ R"({
 
 	return TempString.ToString();
 }}
-)", Platform::Is32Bit() ? "__thiscall" : "");
+)",
+      Platform::Is32Bit() ? "__thiscall" : "");
 
-	constexpr const char* GetRawStringWithInlinedAppendString =
-		R"({
+  constexpr const char *GetRawStringWithInlinedAppendString =
+      R"({
 	TCHAR buffer[1024];
     FString TempString(buffer, 0, 1024);
 
@@ -5688,8 +7289,8 @@ R"({
 }
 )";
 
-	constexpr const char* GetRawStringWithNameArray =
-		R"({
+  constexpr const char *GetRawStringWithNameArray =
+      R"({
 	if (!GNames)
 		InitInternal();
 
@@ -5702,8 +7303,8 @@ R"({
 }
 )";
 
-	constexpr const char* GetRawStringWithNameArrayWithOutlineNumber =
-		R"({
+  constexpr const char *GetRawStringWithNameArrayWithOutlineNumber =
+      R"({
 	if (!GNames)
 		InitInternal();
 
@@ -5721,106 +7322,141 @@ R"({
 }
 )";
 
-	std::string GetRawStringBody;
-	if (Off::InSDK::Name::AppendNameToString == 0)
-	{
-		GetRawStringBody = Settings::Internal::bUseOutlineNumberName ? GetRawStringWithNameArrayWithOutlineNumber : GetRawStringWithNameArray;
-	}
-	else
-	{
-		GetRawStringBody = Off::InSDK::Name::bIsAppendStringInlinedAndUsed ? GetRawStringWithInlinedAppendString : GetRawStringWithAppendString;
-	}
+  std::string GetRawStringBody;
+  if (Off::InSDK::Name::AppendNameToString == 0) {
+    GetRawStringBody = Settings::Internal::bUseOutlineNumberName
+                           ? GetRawStringWithNameArrayWithOutlineNumber
+                           : GetRawStringWithNameArray;
+  } else {
+    GetRawStringBody = Off::InSDK::Name::bIsAppendStringInlinedAndUsed
+                           ? GetRawStringWithInlinedAppendString
+                           : GetRawStringWithAppendString;
+  }
 
-	std::string GetNameEntryInitializationCode;
+  std::string GetNameEntryInitializationCode;
 
-	if (Off::InSDK::Name::bIsAppendStringInlinedAndUsed)
-		GetNameEntryInitializationCode = "\n\tGetNameEntryFromName = reinterpret_cast<void*>(InSDKUtils::GetImageBase() + Offsets::GetNameEntry);";
+  if (Off::InSDK::Name::bIsAppendStringInlinedAndUsed)
+    GetNameEntryInitializationCode = "\n\tGetNameEntryFromName = "
+                                     "reinterpret_cast<void*>(InSDKUtils::"
+                                     "GetImageBase() + Offsets::GetNameEntry);";
 
-	FName.Functions =
-	{
-		/* constructors */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "constexpr",
-			.NameWithParams = std::format("explicit FName(int32 ComparisonIndex{}{})",
-				!Settings::Internal::bUseOutlineNumberName ? ", uint32 Number = 0" : "",
-				Settings::Internal::bUseCasePreservingName ? ", int32 DisplayIndex = 0" : ""),
-			.Body =
-std::format(R"(	: ComparisonIndex(ComparisonIndex){}{}
+  FName.Functions = {
+      /* constructors */
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "constexpr",
+          .NameWithParams = std::format(
+              "explicit FName(int32 ComparisonIndex{}{})",
+              !Settings::Internal::bUseOutlineNumberName ? ", uint32 Number = 0"
+                                                         : "",
+              Settings::Internal::bUseCasePreservingName
+                  ? ", int32 DisplayIndex = 0"
+                  : ""),
+          .Body = std::format(R"(	: ComparisonIndex(ComparisonIndex){}{}
 {{
 }})",
-!Settings::Internal::bUseOutlineNumberName ? ", Number(Number)" : "",
-Settings::Internal::bUseCasePreservingName ? ", DisplayIndex(DisplayIndex)" : ""),
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FName() = default;",
-			.Body = "",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FName(const FName&) = default;",
-			.Body = "",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "constexpr", .NameWithParams = "FName(FName&&) = default;",
-			.Body = "",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "constexpr FName&", .NameWithParams = "operator=(const FName&) = default;",
-			.Body = "",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "constexpr  FName&", .NameWithParams = "operator=(FName&&) = default;",
-			.Body = "",
-			.bIsStatic = false, .bIsConst = false, .bIsBodyInline = true
-		},
-		/* static functions */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "void", .NameWithParams = "InitInternal()", .Body =
-std::format(R"({{
+                              !Settings::Internal::bUseOutlineNumberName
+                                  ? ", Number(Number)"
+                                  : "",
+                              Settings::Internal::bUseCasePreservingName
+                                  ? ", DisplayIndex(DisplayIndex)"
+                                  : ""),
+          .bIsStatic = false,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr",
+                         .NameWithParams = "FName() = default;",
+                         .Body = "",
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr",
+                         .NameWithParams = "FName(const FName&) = default;",
+                         .Body = "",
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr",
+                         .NameWithParams = "FName(FName&&) = default;",
+                         .Body = "",
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr FName&",
+                         .NameWithParams = "operator=(const FName&) = default;",
+                         .Body = "",
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "constexpr  FName&",
+                         .NameWithParams = "operator=(FName&&) = default;",
+                         .Body = "",
+                         .bIsStatic = false,
+                         .bIsConst = false,
+                         .bIsBodyInline = true},
+      /* static functions */
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "void",
+          .NameWithParams = "InitInternal()",
+          .Body = std::format(R"({{
 	{0} = {2}reinterpret_cast<{1}{2}>(InSDKUtils::GetImageBase() + Offsets::{0});{3}
-}})", NameArrayName, NameArrayType, (Off::InSDK::Name::AppendNameToString == 0 && !Settings::Internal::bUseNamePool ? "*" : ""), GetNameEntryInitializationCode),
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-		},
-		/* const functions */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "IsNone()", .Body =
-std::format(R"({{
+}})",
+                              NameArrayName, NameArrayType,
+                              (Off::InSDK::Name::AppendNameToString == 0 &&
+                                       !Settings::Internal::bUseNamePool
+                                   ? "*"
+                                   : ""),
+                              GetNameEntryInitializationCode),
+          .bIsStatic = true,
+          .bIsConst = false,
+          .bIsBodyInline = true},
+      /* const functions */
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "bool",
+          .NameWithParams = "IsNone()",
+          .Body = std::format(
+              R"({{
 	return !{}{};
 }}
 )",
-Settings::Internal::bUseCasePreservingName ? "DisplayIndex" : "ComparisonIndex",
-!Settings::Internal::bUseOutlineNumberName ? "&& !Number" : ""),
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "int32", .NameWithParams = "GetDisplayIndex()", .Body =
-std::format(R"({{
+              Settings::Internal::bUseCasePreservingName ? "DisplayIndex"
+                                                         : "ComparisonIndex",
+              !Settings::Internal::bUseOutlineNumberName ? "&& !Number" : ""),
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = true},
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "int32",
+          .NameWithParams = "GetDisplayIndex()",
+          .Body = std::format(R"({{
 	return {};
 }}
-)", Settings::Internal::bUseCasePreservingName ? "DisplayIndex" : "ComparisonIndex"),
-				.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "std::string", .NameWithParams = "GetRawString()", .Body = GetRawStringBody,
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "std::string", .NameWithParams = "ToString()", .Body = R"({
+)",
+                              Settings::Internal::bUseCasePreservingName
+                                  ? "DisplayIndex"
+                                  : "ComparisonIndex"),
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "std::string",
+                         .NameWithParams = "GetRawString()",
+                         .Body = GetRawStringBody,
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "std::string",
+                         .NameWithParams = "ToString()",
+                         .Body = R"({
 	std::string OutputString = GetRawString();
 
 	size_t pos = OutputString.rfind('/');
@@ -5831,89 +7467,101 @@ std::format(R"({{
 	return OutputString.substr(pos + 1);
 }
 )",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		/* operators */
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator==(const FName& Other)", .Body =
-std::format(R"({{
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      /* operators */
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "bool",
+          .NameWithParams = "operator==(const FName& Other)",
+          .Body = std::format(R"({{
 	return ComparisonIndex == Other.ComparisonIndex{};
-}})", !Settings::Internal::bUseOutlineNumberName ? " && Number == Other.Number" : ""),
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator!=(const FName& Other)", .Body =
-std::format(R"({{
+}})",
+                              !Settings::Internal::bUseOutlineNumberName
+                                  ? " && Number == Other.Number"
+                                  : ""),
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = true},
+      PredefinedFunction{
+          .CustomComment = "",
+          .ReturnType = "bool",
+          .NameWithParams = "operator!=(const FName& Other)",
+          .Body = std::format(R"({{
 	return ComparisonIndex != Other.ComparisonIndex{};
-}})", !Settings::Internal::bUseOutlineNumberName ? " || Number != Other.Number" : ""),
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-	};
+}})",
+                              !Settings::Internal::bUseOutlineNumberName
+                                  ? " || Number != Other.Number"
+                                  : ""),
+          .bIsStatic = false,
+          .bIsConst = true,
+          .bIsBodyInline = true},
+  };
 
-	if constexpr (Settings::CppGenerator::bAddManualOverrideOptions)
-	{
-		FName.Functions.insert(
-			FName.Functions.begin() + 1,
-			PredefinedFunction{
-			.CustomComment = "",
-			.ReturnType = "void", .NameWithParams = "InitManually(void* Location)", .Body =
-std::format(R"({{
+  if constexpr (Settings::CppGenerator::bAddManualOverrideOptions) {
+    FName.Functions.insert(
+        FName.Functions.begin() + 1,
+        PredefinedFunction{
+            .CustomComment = "",
+            .ReturnType = "void",
+            .NameWithParams = "InitManually(void* Location)",
+            .Body = std::format(R"({{
 	{0} = {2}reinterpret_cast<{1}{2}>(Location);
-}})", NameArrayName, NameArrayType, (Off::InSDK::Name::AppendNameToString == 0 && !Settings::Internal::bUseNamePool ? "*" : "")),
-			.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-			});
-	}
+}})",
+                                NameArrayName, NameArrayType,
+                                (Off::InSDK::Name::AppendNameToString == 0 &&
+                                         !Settings::Internal::bUseNamePool
+                                     ? "*"
+                                     : "")),
+            .bIsStatic = true,
+            .bIsConst = false,
+            .bIsBodyInline = true});
+  }
 
-	/* Static `Init()` — resolves AppendString or GNames from imagebase and
-	 * applies the matching per-game decryption hook. The consumer calls
-	 * `FName::Init()` once at startup and never touches the static directly:
-	 *
-	 *   SDK::FName::Init();  // populates AppendString or GNames
-	 *
-	 * For TNameEntryArray games (PUBG): runs DecryptNameArray on the raw
-	 * `ImageBase + Offsets::GNames`, then derefs once to get the live array.
-	 * For FNamePool games (Valorant): runs DecryptNamePool on the raw address.
-	 * For AppendString games: just casts `ImageBase + Offsets::AppendString`. */
-	{
-		std::string InitBody;
-		if (Off::InSDK::Name::AppendNameToString != 0)
-		{
-			InitBody = R"({
+  /* Static `Init()` — resolves AppendString or GNames from imagebase and
+   * applies the matching per-game decryption hook. The consumer calls
+   * `FName::Init()` once at startup and never touches the static directly:
+   *
+   *   SDK::FName::Init();  // populates AppendString or GNames
+   *
+   * For TNameEntryArray games (PUBG): runs DecryptNameArray on the raw
+   * `ImageBase + Offsets::GNames`, then derefs once to get the live array.
+   * For FNamePool games (Valorant): runs DecryptNamePool on the raw address.
+   * For AppendString games: just casts `ImageBase + Offsets::AppendString`. */
+  {
+    std::string InitBody;
+    if (Off::InSDK::Name::AppendNameToString != 0) {
+      InitBody = R"({
 	AppendString = reinterpret_cast<void*>(InSDKUtils::GetImageBase() + Offsets::AppendString);
 })";
-		}
-		else if (Settings::Internal::bUseNamePool)
-		{
-			InitBody = R"({
+    } else if (Settings::Internal::bUseNamePool) {
+      InitBody = R"({
 	const uintptr_t Raw = InSDKUtils::GetImageBase() + Offsets::GNames;
 	GNames = reinterpret_cast<FNamePool*>(FNamePool::DecryptNamePool(Raw));
 })";
-		}
-		else
-		{
-			InitBody = R"({
+    } else {
+      InitBody = R"({
 	const uintptr_t Raw = InSDKUtils::GetImageBase() + Offsets::GNames;
 	const uintptr_t PtrToPtr = TNameEntryArray::DecryptNameArray(Raw);
 	GNames = *reinterpret_cast<TNameEntryArray**>(PtrToPtr);
 })";
-		}
+    }
 
-		FName.Functions.insert(
-			FName.Functions.begin() + 1,
-			PredefinedFunction{
-				.CustomComment = "",
-				.ReturnType = "void", .NameWithParams = "Init()", .Body = InitBody,
-				.bIsStatic = true, .bIsConst = false, .bIsBodyInline = true
-			});
-	}
+    FName.Functions.insert(FName.Functions.begin() + 1,
+                           PredefinedFunction{.CustomComment = "",
+                                              .ReturnType = "void",
+                                              .NameWithParams = "Init()",
+                                              .Body = InitBody,
+                                              .bIsStatic = true,
+                                              .bIsConst = false,
+                                              .bIsBodyInline = true});
+  }
 
-	GenerateStruct(&FName, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FName, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
-
-	BasicHpp <<
-		R"(
+  BasicHpp <<
+      R"(
 template<typename ClassType>
 class TSubclassOf
 {
@@ -5977,165 +7625,236 @@ public:
 };
 )";
 
-	/* struct FStructBaseChain */
-	PredefinedStruct FStructBaseChain = PredefinedStruct{
-		.UniqueName = "FStructBaseChain", .Size = sizeof(void*) + sizeof(int32), .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-	};
+  /* struct FStructBaseChain */
+  PredefinedStruct FStructBaseChain =
+      PredefinedStruct{.UniqueName = "FStructBaseChain",
+                       .Size = sizeof(void *) + sizeof(int32),
+                       .Alignment = alignof(void *),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = false,
+                       .bIsClass = false,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
-	FStructBaseChain.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "FStructBaseChain**", .Name = "StructBaseChainArray", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "NumStructBasesInChainMinusOne", .Offset = sizeof(void*), .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  FStructBaseChain.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "FStructBaseChain**",
+                       .Name = "StructBaseChainArray",
+                       .Offset = 0x0,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "NumStructBasesInChainMinusOne",
+                       .Offset = sizeof(void *),
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	GenerateStruct(&FStructBaseChain, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FStructBaseChain, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
+  const int32 TextDataSize =
+      (Off::InSDK::Text::InTextDataStringOffset + sizeof(FString));
 
-	const int32 TextDataSize = (Off::InSDK::Text::InTextDataStringOffset + sizeof(FString));
+  /* class FTextData */
+  PredefinedStruct FTextData = PredefinedStruct{.UniqueName = "FTextData",
+                                                .Size = TextDataSize,
+                                                .Alignment = alignof(FString),
+                                                .bUseExplictAlignment = false,
+                                                .bIsFinal = true,
+                                                .bIsClass = true,
+                                                .bIsUnion = false,
+                                                .Super = nullptr};
 
-	/* class FTextData */
-	PredefinedStruct FTextData = PredefinedStruct{
-		.UniqueName = "FTextData", .Size = TextDataSize, .Alignment = alignof(FString), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  FTextData.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class FString",
+                       .Name = "TextSource",
+                       .Offset = Off::InSDK::Text::InTextDataStringOffset,
+                       .Size = sizeof(FString),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(FString),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	FTextData.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class FString", .Name = "TextSource", .Offset = Off::InSDK::Text::InTextDataStringOffset, .Size = sizeof(FString), .ArrayDim = 0x1, .Alignment = alignof(FString),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
-
-	BasicHpp << R"(
+  BasicHpp << R"(
 namespace FTextImpl
 {)";
-	GenerateStruct(&FTextData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	BasicHpp << "}\n";
+  GenerateStruct(&FTextData, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  BasicHpp << "}\n";
 
-	/* class FText */
-	PredefinedStruct FText = PredefinedStruct{
-		.UniqueName = "FText", .Size = Off::InSDK::Text::TextSize, .Alignment = sizeof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  /* class FText */
+  PredefinedStruct FText = PredefinedStruct{.UniqueName = "FText",
+                                            .Size = Off::InSDK::Text::TextSize,
+                                            .Alignment = sizeof(void *),
+                                            .bUseExplictAlignment = false,
+                                            .bIsFinal = true,
+                                            .bIsClass = true,
+                                            .bIsUnion = false,
+                                            .Super = nullptr};
 
-	FText.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "class FTextImpl::FTextData*", .Name = "TextData", .Offset = Off::InSDK::Text::TextDatOffset, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = 0x1,
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  FText.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "class FTextImpl::FTextData*",
+                       .Name = "TextData",
+                       .Offset = Off::InSDK::Text::TextDatOffset,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = 0x1,
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	FText.Functions =
-	{
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "const class FString&", .NameWithParams = "GetStringRef()", .Body =
-R"({
+  FText.Functions = {
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "const class FString&",
+                         .NameWithParams = "GetStringRef()",
+                         .Body =
+                             R"({
 	return TextData->TextSource;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "std::string", .NameWithParams = "ToString()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "std::string",
+                         .NameWithParams = "ToString()",
+                         .Body =
+                             R"({
 	return TextData->TextSource.ToString();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+  };
 
-	GenerateStruct(&FText, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FText, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
+  constexpr int32 FWeakObjectPtrSize = 0x08;
 
-	constexpr int32 FWeakObjectPtrSize = 0x08;
+  /* class FWeakObjectPtr */
+  PredefinedStruct FWeakObjectPtr =
+      PredefinedStruct{.UniqueName = "FWeakObjectPtr",
+                       .Size = FWeakObjectPtrSize,
+                       .Alignment = alignof(int32),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = false,
+                       .bIsClass = true,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
-	/* class FWeakObjectPtr */
-	PredefinedStruct FWeakObjectPtr = PredefinedStruct{
-		.UniqueName = "FWeakObjectPtr", .Size = FWeakObjectPtrSize, .Alignment = alignof(int32), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  FWeakObjectPtr.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "ObjectIndex",
+                       .Offset = 0x0,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "ObjectSerialNumber",
+                       .Offset = 0x4,
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	FWeakObjectPtr.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "ObjectIndex", .Offset = 0x0, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "ObjectSerialNumber", .Offset = 0x4, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
-
-	FWeakObjectPtr.Functions =
-	{
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UObject*", .NameWithParams = "Get()", .Body =
-R"({
+  FWeakObjectPtr.Functions = {
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UObject*",
+                         .NameWithParams = "Get()",
+                         .Body =
+                             R"({
 	return UObject::GObjects->GetByIndex(ObjectIndex);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UObject*", .NameWithParams = "operator->()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UObject*",
+                         .NameWithParams = "operator->()",
+                         .Body =
+                             R"({
 	return UObject::GObjects->GetByIndex(ObjectIndex);
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator==(const FWeakObjectPtr& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams =
+                             "operator==(const FWeakObjectPtr& Other)",
+                         .Body =
+                             R"({
 	return ObjectIndex == Other.ObjectIndex;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator!=(const FWeakObjectPtr& Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams =
+                             "operator!=(const FWeakObjectPtr& Other)",
+                         .Body =
+                             R"({
 	return ObjectIndex != Other.ObjectIndex;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator==(const class UObject* Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams =
+                             "operator==(const class UObject* Other)",
+                         .Body =
+                             R"({
 	return ObjectIndex == Other->Index;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "bool", .NameWithParams = "operator!=(const class UObject* Other)", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "bool",
+                         .NameWithParams =
+                             "operator!=(const class UObject* Other)",
+                         .Body =
+                             R"({
 	return ObjectIndex != Other->Index;
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = false
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = false},
+  };
 
-	GenerateStruct(&FWeakObjectPtr, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FWeakObjectPtr, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
-
-	BasicHpp <<
-		R"(
+  BasicHpp <<
+      R"(
 template<typename UEType>
 class TWeakObjectPtr : public FWeakObjectPtr
 {
@@ -6152,95 +7871,151 @@ public:
 };
 )";
 
+  /* class FUniqueObjectGuid */
+  PredefinedStruct FUniqueObjectGuid =
+      PredefinedStruct{.UniqueName = "FUniqueObjectGuid",
+                       .Size = 0x10,
+                       .Alignment = alignof(uint32),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = true,
+                       .bIsClass = true,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
-	/* class FUniqueObjectGuid */
-	PredefinedStruct FUniqueObjectGuid = PredefinedStruct{
-		.UniqueName = "FUniqueObjectGuid", .Size = 0x10, .Alignment = alignof(uint32), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  FUniqueObjectGuid.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint32",
+                       .Name = "A",
+                       .Offset = 0x0,
+                       .Size = sizeof(uint32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint32",
+                       .Name = "B",
+                       .Offset = 0x4,
+                       .Size = sizeof(uint32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint32",
+                       .Name = "C",
+                       .Offset = 0x8,
+                       .Size = sizeof(uint32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "uint32",
+                       .Name = "D",
+                       .Offset = 0xC,
+                       .Size = sizeof(uint32),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(uint32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	FUniqueObjectGuid.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint32", .Name = "A", .Offset = 0x0, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint32", .Name = "B", .Offset = 0x4, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint32", .Name = "C", .Offset = 0x8, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "uint32", .Name = "D", .Offset = 0xC, .Size = sizeof(uint32), .ArrayDim = 0x1, .Alignment = alignof(uint32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  GenerateStruct(&FUniqueObjectGuid, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
-	GenerateStruct(&FUniqueObjectGuid, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  /* class TPersistentObjectPtr */
+  PredefinedStruct TPersistentObjectPtr =
+      PredefinedStruct{.CustomTemplateText = "template<typename TObjectID>",
+                       .UniqueName = "TPersistentObjectPtr",
+                       .Size = 0x0,
+                       .Alignment = sizeof(void *),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = false,
+                       .bIsClass = true,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
+  const int32 ObjectIDOffset =
+      Settings::Internal::bIsWeakObjectPtrWithoutTag ? 0x8 : 0xC;
 
-	/* class TPersistentObjectPtr */
-	PredefinedStruct TPersistentObjectPtr = PredefinedStruct{
-		.CustomTemplateText = "template<typename TObjectID>",
-		.UniqueName = "TPersistentObjectPtr", .Size = 0x0, .Alignment = sizeof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  TPersistentObjectPtr.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "FWeakObjectPtr",
+                       .Name = "WeakPtr",
+                       .Offset = 0x0,
+                       .Size = FWeakObjectPtrSize,
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "int32",
+                       .Name = "TagAtLastTest",
+                       .Offset = sizeof(void *),
+                       .Size = sizeof(int32),
+                       .ArrayDim = 0x1,
+                       .Alignment = sizeof(int32),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "TObjectID",
+                       .Name = "ObjectID",
+                       .Offset = ObjectIDOffset,
+                       .Size = 0x00,
+                       .ArrayDim = 0x1,
+                       .Alignment = 0x1,
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	const int32 ObjectIDOffset = Settings::Internal::bIsWeakObjectPtrWithoutTag ? 0x8 : 0xC;
+  if (Settings::Internal::bIsWeakObjectPtrWithoutTag)
+    TPersistentObjectPtr.Properties.erase(
+        TPersistentObjectPtr.Properties.begin() + 1); // TagAtLast
 
-	TPersistentObjectPtr.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "FWeakObjectPtr", .Name = "WeakPtr", .Offset = 0x0, .Size = FWeakObjectPtrSize, .ArrayDim = 0x1, .Alignment = alignof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "int32", .Name = "TagAtLastTest", .Offset = sizeof(void*), .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = sizeof(int32),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "TObjectID", .Name = "ObjectID", .Offset = ObjectIDOffset, .Size = 0x00, .ArrayDim = 0x1, .Alignment = 0x1,
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
-
-	if (Settings::Internal::bIsWeakObjectPtrWithoutTag)
-		TPersistentObjectPtr.Properties.erase(TPersistentObjectPtr.Properties.begin() + 1); // TagAtLast
-
-	TPersistentObjectPtr.Functions =
-	{
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UObject*", .NameWithParams = "Get()", .Body =
-R"({
+  TPersistentObjectPtr.Functions = {
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UObject*",
+                         .NameWithParams = "Get()",
+                         .Body =
+                             R"({
 	return WeakPtr.Get();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UObject*", .NameWithParams = "operator->()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UObject*",
+                         .NameWithParams = "operator->()",
+                         .Body =
+                             R"({
 	return WeakPtr.Get();
 })",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+  };
 
-	GenerateStruct(&TPersistentObjectPtr, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&TPersistentObjectPtr, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
-
-	/* class TLazyObjectPtr */
-	BasicHpp <<
-		R"(
+  /* class TLazyObjectPtr */
+  BasicHpp <<
+      R"(
 template<typename UEType>
 class TLazyObjectPtr : public TPersistentObjectPtr<FUniqueObjectGuid>
 {
@@ -6256,61 +8031,74 @@ public:
 };
 )";
 
-
-	// Start Namespace 'FakeSoftObjectPtr'
-	BasicHpp <<
-		R"(
+  // Start Namespace 'FakeSoftObjectPtr'
+  BasicHpp <<
+      R"(
 namespace FakeSoftObjectPtr
 {
 )";
 
-	UEStruct SoftObjectPath = ObjectArray::FindObjectFast<UEStruct>("SoftObjectPath");
+  UEStruct SoftObjectPath =
+      ObjectArray::FindObjectFast<UEStruct>("SoftObjectPath");
 
-	/* if SoftObjectPath doesn't exist just generate FStringAssetReference and call it SoftObjectPath, it's basically the same thing anyways */
-	if (!SoftObjectPath)
-	{
-		/* struct FSoftObjectPtr */
-		PredefinedStruct FSoftObjectPath = PredefinedStruct{
-			.UniqueName = "FSoftObjectPath", .Size = 0x10, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-		};
+  /* if SoftObjectPath doesn't exist just generate FStringAssetReference and
+   * call it SoftObjectPath, it's basically the same thing anyways */
+  if (!SoftObjectPath) {
+    /* struct FSoftObjectPtr */
+    PredefinedStruct FSoftObjectPath =
+        PredefinedStruct{.UniqueName = "FSoftObjectPath",
+                         .Size = 0x10,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = false,
+                         .bIsClass = false,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
-		FSoftObjectPath.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class FString", .Name = "AssetLongPathname", .Offset = 0x0, .Size = sizeof(FString), .ArrayDim = 0x1, .Alignment = alignof(FString),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+    FSoftObjectPath.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class FString",
+                         .Name = "AssetLongPathname",
+                         .Offset = 0x0,
+                         .Size = sizeof(FString),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(FString),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-		GenerateStruct(&FSoftObjectPath, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
-	else /* if SoftObjectPath exists generate a copy of it within this namespace to allow for TSoftObjectPtr declaration (comes before real SoftObjectPath) */
-	{
-		UEProperty Assetpath = SoftObjectPath.FindMember("AssetPath");
+    GenerateStruct(&FSoftObjectPath, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+  } else /* if SoftObjectPath exists generate a copy of it within this namespace
+            to allow for TSoftObjectPtr declaration (comes before real
+            SoftObjectPath) */
+  {
+    UEProperty Assetpath = SoftObjectPath.FindMember("AssetPath");
 
-		if (Assetpath && Assetpath.IsA(EClassCastFlags::StructProperty))
-			GenerateStruct(Assetpath.Cast<UEStructProperty>().GetUnderlayingStruct(), BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+    if (Assetpath && Assetpath.IsA(EClassCastFlags::StructProperty))
+      GenerateStruct(Assetpath.Cast<UEStructProperty>().GetUnderlayingStruct(),
+                     BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
-		GenerateStruct(SoftObjectPath, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
+    GenerateStruct(SoftObjectPath, BasicHpp, BasicCpp, BasicHpp,
+                   AssertionsFile);
+  }
 
-	// Start Namespace 'FakeSoftObjectPtr'
-	BasicHpp << "\n}\n";
+  // Start Namespace 'FakeSoftObjectPtr'
+  BasicHpp << "\n}\n";
 
-
-	/* struct FSoftObjectPtr */
-	BasicHpp <<
-		R"(
+  /* struct FSoftObjectPtr */
+  BasicHpp <<
+      R"(
 class FSoftObjectPtr : public TPersistentObjectPtr<FakeSoftObjectPtr::FSoftObjectPath>
 {
 };
 )";
 
-
-	/* struct TSoftObjectPtr */
-	BasicHpp <<
-		R"(
+  /* struct TSoftObjectPtr */
+  BasicHpp <<
+      R"(
 template<typename UEType>
 class TSoftObjectPtr : public FSoftObjectPtr
 {
@@ -6326,9 +8114,9 @@ public:
 };
 )";
 
-	/* struct TSoftClassPtr */
-	BasicHpp <<
-		R"(
+  /* struct TSoftClassPtr */
+  BasicHpp <<
+      R"(
 template<typename UEType>
 class TSoftClassPtr : public FSoftObjectPtr
 {
@@ -6342,13 +8130,12 @@ public:
 		return static_cast<UEType*>(TPersistentObjectPtr::Get());
 	}
 };
-)";	
+)";
 
-	if constexpr (Settings::EngineCore::bEnableEncryptedObjectPropertySupport)
-	{
-		/* struct FEncryptedObjPtr */
-		BasicHpp <<
-			R"(
+  if constexpr (Settings::EngineCore::bEnableEncryptedObjectPropertySupport) {
+    /* struct FEncryptedObjPtr */
+    BasicHpp <<
+        R"(
 class FEncryptedObjPtr
 {
 public:
@@ -6360,9 +8147,9 @@ public:
 };
 )";
 
-		/* struct TEncryptedObjPtr */
-		BasicHpp <<
-			R"(
+    /* struct TEncryptedObjPtr */
+    BasicHpp <<
+        R"(
 template<typename UEType>
 class TEncryptedObjPtr : public FEncryptedObjPtr
 {
@@ -6418,132 +8205,192 @@ public:
 	}
 };
 )";
-	}
+  }
 
+  /* class FScriptInterface */
+  PredefinedStruct FScriptInterface =
+      PredefinedStruct{.UniqueName = "FScriptInterface",
+                       .Size = sizeof(void *) + sizeof(void *),
+                       .Alignment = alignof(void *),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = false,
+                       .bIsClass = true,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
-	/* class FScriptInterface */
-	PredefinedStruct FScriptInterface = PredefinedStruct{
-		.UniqueName = "FScriptInterface", .Size = sizeof(void*) + sizeof(void*), .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  FScriptInterface.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "UObject*",
+                       .Name = "ObjectPointer",
+                       .Offset = 0x0,
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "void*",
+                       .Name = "InterfacePointer",
+                       .Offset = sizeof(void *),
+                       .Size = sizeof(void *),
+                       .ArrayDim = 0x1,
+                       .Alignment = alignof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	FScriptInterface.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "UObject*", .Name = "ObjectPointer", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "void*", .Name = "InterfacePointer", .Offset = sizeof(void*), .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
-
-	FScriptInterface.Functions =
-	{
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "class UObject*", .NameWithParams = "GetObjectRef()", .Body =
-R"({
+  FScriptInterface.Functions = {
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "class UObject*",
+                         .NameWithParams = "GetObjectRef()",
+                         .Body =
+                             R"({
 	return ObjectPointer;
 }
 )",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-		PredefinedFunction {
-			.CustomComment = "",
-			.ReturnType = "void*", .NameWithParams = "GetInterfaceRef()", .Body =
-R"({
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+      PredefinedFunction{.CustomComment = "",
+                         .ReturnType = "void*",
+                         .NameWithParams = "GetInterfaceRef()",
+                         .Body =
+                             R"({
 	return InterfacePointer;
 }
 )",
-			.bIsStatic = false, .bIsConst = true, .bIsBodyInline = true
-		},
-	};
+                         .bIsStatic = false,
+                         .bIsConst = true,
+                         .bIsBodyInline = true},
+  };
 
-	GenerateStruct(&FScriptInterface, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FScriptInterface, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
+  /* class TScriptInterface */
+  PredefinedStruct TScriptInterface =
+      PredefinedStruct{.CustomTemplateText = "template<class InterfaceType>",
+                       .UniqueName = "TScriptInterface",
+                       .Size = sizeof(void *) * 2,
+                       .Alignment = alignof(void *),
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = true,
+                       .bIsClass = true,
+                       .bIsUnion = false,
+                       .Super = &FScriptInterface};
 
-	/* class TScriptInterface */
-	PredefinedStruct TScriptInterface = PredefinedStruct{
-		.CustomTemplateText = "template<class InterfaceType>",
-		.UniqueName = "TScriptInterface", .Size = sizeof(void*) * 2, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = &FScriptInterface
-	};
+  GenerateStruct(&TScriptInterface, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
-	GenerateStruct(&TScriptInterface, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  if (Settings::Internal::bUseFProperty) {
+    /* class FFieldPath */
+    PredefinedStruct FFieldPath =
+        PredefinedStruct{.UniqueName = "FFieldPath",
+                         .Size = PropertySizes::FieldPathProperty,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = false,
+                         .bIsClass = true,
+                         .bIsUnion = false,
+                         .Super = nullptr};
 
+    FFieldPath.Properties = {
+        PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                         .Type = "class FField*",
+                         .Name = "ResolvedField",
+                         .Offset = 0x0,
+                         .Size = sizeof(void *),
+                         .ArrayDim = 0x1,
+                         .Alignment = alignof(void *),
+                         .bIsStatic = false,
+                         .bIsZeroSizeMember = false,
+                         .bIsBitField = false,
+                         .BitIndex = 0xFF},
+    };
 
-	if (Settings::Internal::bUseFProperty)
-	{
-		/* class FFieldPath */
-		PredefinedStruct FFieldPath = PredefinedStruct{
-			.UniqueName = "FFieldPath", .Size = PropertySizes::FieldPathProperty, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-		};
+    /* #ifdef WITH_EDITORONLY_DATA */
+    const bool bIsWithEditorOnlyData = PropertySizes::FieldPathProperty > 0x20;
 
-		FFieldPath.Properties =
-		{
-			PredefinedMember {
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "class FField*", .Name = "ResolvedField", .Offset = 0x0, .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			},
-		};
+    if (bIsWithEditorOnlyData) {
+      FFieldPath.Properties.emplace_back(
+          PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                           .Type = "class FFieldClass*",
+                           .Name = "InitialFieldClass",
+                           .Offset = sizeof(void *),
+                           .Size = sizeof(void *),
+                           .ArrayDim = 0x1,
+                           .Alignment = alignof(void *),
+                           .bIsStatic = false,
+                           .bIsZeroSizeMember = false,
+                           .bIsBitField = false,
+                           .BitIndex = 0xFF});
+      FFieldPath.Properties.emplace_back(
+          PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                           .Type = "int32",
+                           .Name = "FieldPathSerialNumber",
+                           .Offset = sizeof(void *) * 2,
+                           .Size = sizeof(int32),
+                           .ArrayDim = 0x1,
+                           .Alignment = alignof(int32),
+                           .bIsStatic = false,
+                           .bIsZeroSizeMember = false,
+                           .bIsBitField = false,
+                           .BitIndex = 0xFF});
+    }
 
-		/* #ifdef WITH_EDITORONLY_DATA */
-		const bool bIsWithEditorOnlyData = PropertySizes::FieldPathProperty > 0x20;
+    FFieldPath.Properties.push_back(PredefinedMember{
+        .Comment = "NOT AUTO-GENERATED PROPERTY",
+        .Type = "TWeakObjectPtr<class UStruct>",
+        .Name = "ResolvedOwner",
+        .Offset =
+            (bIsWithEditorOnlyData ? (int)sizeof(void *) + (int)sizeof(void *) +
+                                         (int)sizeof(int32)
+                                   : (int)sizeof(void *)),
+        .Size = 0x8,
+        .ArrayDim = 0x1,
+        .Alignment = alignof(void *),
+        .bIsStatic = false,
+        .bIsZeroSizeMember = false,
+        .bIsBitField = false,
+        .BitIndex = 0xFF});
+    FFieldPath.Properties.push_back(PredefinedMember{
+        .Comment = "NOT AUTO-GENERATED PROPERTY",
+        .Type = "TArray<FName>",
+        .Name = "Path",
+        .Offset =
+            (bIsWithEditorOnlyData ? (int)sizeof(void *) + (int)sizeof(void *) +
+                                         (int)sizeof(int32) + 0x08
+                                   : (int)sizeof(void *) * 2),
+        .Size = sizeof(TArray<int>),
+        .ArrayDim = 0x1,
+        .Alignment = alignof(void *),
+        .bIsStatic = false,
+        .bIsZeroSizeMember = false,
+        .bIsBitField = false,
+        .BitIndex = 0xFF});
 
-		if (bIsWithEditorOnlyData)
-		{
-			FFieldPath.Properties.emplace_back
-			(
-				PredefinedMember{
-					.Comment = "NOT AUTO-GENERATED PROPERTY",
-					.Type = "class FFieldClass*", .Name = "InitialFieldClass", .Offset = sizeof(void*), .Size = sizeof(void*), .ArrayDim = 0x1, .Alignment = alignof(void*),
-					.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-				}
-			);
-			FFieldPath.Properties.emplace_back
-			(
-				PredefinedMember{
-					.Comment = "NOT AUTO-GENERATED PROPERTY",
-					.Type = "int32", .Name = "FieldPathSerialNumber", .Offset = sizeof(void*) * 2, .Size = sizeof(int32), .ArrayDim = 0x1, .Alignment = alignof(int32),
-					.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-				}
-			);
-		}
+    GenerateStruct(&FFieldPath, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
-		FFieldPath.Properties.push_back
-		(
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "TWeakObjectPtr<class UStruct>", .Name = "ResolvedOwner", .Offset = (bIsWithEditorOnlyData ? (int)sizeof(void*) + (int)sizeof(void*) + (int)sizeof(int32) : (int)sizeof(void*)), .Size = 0x8, .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			}
-		);
-		FFieldPath.Properties.push_back
-		(
-			PredefinedMember{
-				.Comment = "NOT AUTO-GENERATED PROPERTY",
-				.Type = "TArray<FName>", .Name = "Path", .Offset = (bIsWithEditorOnlyData ? (int)sizeof(void*) + (int)sizeof(void*) + (int)sizeof(int32) + 0x08 : (int)sizeof(void*) * 2), .Size = sizeof(TArray<int>), .ArrayDim = 0x1, .Alignment = alignof(void*),
-				.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-			}
-		);
+    /* class TFieldPath */
+    PredefinedStruct TFieldPath =
+        PredefinedStruct{.CustomTemplateText = "template<class PropertyType>",
+                         .UniqueName = "TFieldPath",
+                         .Size = PropertySizes::FieldPathProperty,
+                         .Alignment = alignof(void *),
+                         .bUseExplictAlignment = false,
+                         .bIsFinal = true,
+                         .bIsClass = true,
+                         .bIsUnion = false,
+                         .Super = &FFieldPath};
 
-		GenerateStruct(&FFieldPath, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+    GenerateStruct(&TFieldPath, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
-		/* class TFieldPath */
-		PredefinedStruct TFieldPath = PredefinedStruct{
-			.CustomTemplateText = "template<class PropertyType>",
-			.UniqueName = "TFieldPath", .Size = PropertySizes::FieldPathProperty, .Alignment = alignof(void*), .bUseExplictAlignment = false, .bIsFinal = true, .bIsClass = true, .bIsUnion = false, .Super = &FFieldPath
-		};
-
-		GenerateStruct(&TFieldPath, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-
-
-
-		// TOptional
-		BasicHpp << R"(
+    // TOptional
+    BasicHpp << R"(
 
 template<typename OptionalType, bool bIsIntrusiveUnsetCheck = false>
 class TOptional
@@ -6609,105 +8456,173 @@ public:
 };
 
 )";
-	} /* End 'if (Settings::Internal::bUseFProperty)' */
+  } /* End 'if (Settings::Internal::bUseFProperty)' */
 
-	const auto ScriptDelegateSize = (FWeakObjectPtrSize + Off::InSDK::Name::FNameSize);
+  const auto ScriptDelegateSize =
+      (FWeakObjectPtrSize + Off::InSDK::Name::FNameSize);
 
-	/* FScriptDelegate */
-	PredefinedStruct FScriptDelegate = PredefinedStruct{
-		.UniqueName = "FScriptDelegate", .Size = ScriptDelegateSize, .Alignment = 0x4, .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = false, .bIsUnion = false, .Super = nullptr
-	};
+  /* FScriptDelegate */
+  PredefinedStruct FScriptDelegate =
+      PredefinedStruct{.UniqueName = "FScriptDelegate",
+                       .Size = ScriptDelegateSize,
+                       .Alignment = 0x4,
+                       .bUseExplictAlignment = false,
+                       .bIsFinal = false,
+                       .bIsClass = false,
+                       .bIsUnion = false,
+                       .Super = nullptr};
 
-	FScriptDelegate.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "FWeakObjectPtr", .Name = "Object", .Offset = 0x0, .Size = FWeakObjectPtrSize, .ArrayDim = 0x1, .Alignment = 0x4,
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "FName", .Name = "FunctionName", .Offset = FWeakObjectPtrSize, .Size = Off::InSDK::Name::FNameSize, .ArrayDim = 0x1, .Alignment = 0x4,
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  FScriptDelegate.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "FWeakObjectPtr",
+                       .Name = "Object",
+                       .Offset = 0x0,
+                       .Size = FWeakObjectPtrSize,
+                       .ArrayDim = 0x1,
+                       .Alignment = 0x4,
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "FName",
+                       .Name = "FunctionName",
+                       .Offset = FWeakObjectPtrSize,
+                       .Size = Off::InSDK::Name::FNameSize,
+                       .ArrayDim = 0x1,
+                       .Alignment = 0x4,
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	GenerateStruct(&FScriptDelegate, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  GenerateStruct(&FScriptDelegate, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
+  /* TDelegate */
+  PredefinedStruct TDelegate = PredefinedStruct{
+      .CustomTemplateText = "template<typename FunctionSignature>",
+      .UniqueName = "TDelegate",
+      .Size = PropertySizes::DelegateProperty,
+      .Alignment = 0x4,
+      .bUseExplictAlignment = false,
+      .bIsFinal = false,
+      .bIsClass = true,
+      .bIsUnion = false,
+      .Super = nullptr};
 
-	/* TDelegate */
-	PredefinedStruct TDelegate = PredefinedStruct{
-		.CustomTemplateText = "template<typename FunctionSignature>",
-		.UniqueName = "TDelegate", .Size = PropertySizes::DelegateProperty, .Alignment = 0x4, .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  TDelegate.Properties = {
+      PredefinedMember{
+          .Comment = "Validity Check",
+          .Type =
+              "static_assert(false, \"TDelegate should be used with a function "
+              "signature. Something might be wrong in the SDK-Generator.\")",
+          .Name = "",
+          .Offset = 0x0,
+          .Size = 0x10,
+          .ArrayDim = 0x0,
+          .Alignment = 0x8,
+          .bIsStatic = true,
+          .bIsZeroSizeMember = true,
+          .bIsBitField = false,
+          .BitIndex = 0xFF},
+  };
 
-	TDelegate.Properties =
-	{
-		PredefinedMember{
-			.Comment = "Validity Check",
-			.Type = "static_assert(false, \"TDelegate should be used with a function signature. Something might be wrong in the SDK-Generator.\")", .Name = "", .Offset = 0x0, .Size = 0x10, .ArrayDim = 0x0, .Alignment = 0x8,
-			.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  GenerateStruct(&TDelegate, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
 
+  /* TDelegate<Ret(Args...)> */
+  PredefinedStruct TDelegateSpezialiation = PredefinedStruct{
+      .CustomTemplateText = "template<typename Ret, typename... Args>",
+      .UniqueName = "TDelegate<Ret(Args...)>",
+      .Size = PropertySizes::DelegateProperty,
+      .Alignment = 0x1,
+      .bUseExplictAlignment = false,
+      .bIsFinal = false,
+      .bIsClass = true,
+      .bIsUnion = false,
+      .Super = nullptr};
 
-	GenerateStruct(&TDelegate, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  TDelegateSpezialiation.Properties = {
+      PredefinedMember{.Comment = "NOT AUTO-GENERATED PROPERTY",
+                       .Type = "FScriptDelegate",
+                       .Name = "BoundFunction",
+                       .Offset = 0x0,
+                       .Size = ScriptDelegateSize,
+                       .ArrayDim = 0x1,
+                       .Alignment = sizeof(void *),
+                       .bIsStatic = false,
+                       .bIsZeroSizeMember = false,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF}};
 
-	/* TDelegate<Ret(Args...)> */
-	PredefinedStruct TDelegateSpezialiation = PredefinedStruct{
-		.CustomTemplateText = "template<typename Ret, typename... Args>",
-		.UniqueName = "TDelegate<Ret(Args...)>", .Size = PropertySizes::DelegateProperty, .Alignment = 0x1, .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  GenerateStruct(&TDelegateSpezialiation, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
-	TDelegateSpezialiation.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "FScriptDelegate", .Name = "BoundFunction", .Offset = 0x0, .Size = ScriptDelegateSize, .ArrayDim = 0x1, .Alignment = sizeof(void*),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		}
-	};
+  /* TMulticastInlineDelegate */
+  PredefinedStruct TMulticastInlineDelegate = PredefinedStruct{
+      .CustomTemplateText = "template<typename FunctionSignature>",
+      .UniqueName = "TMulticastInlineDelegate",
+      .Size = PropertySizes::MulticastInlineDelegateProperty,
+      .Alignment = alignof(TArray<int>),
+      .bUseExplictAlignment = false,
+      .bIsFinal = false,
+      .bIsClass = true,
+      .bIsUnion = false,
+      .Super = nullptr};
 
-	GenerateStruct(&TDelegateSpezialiation, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  TMulticastInlineDelegate.Properties = {
+      PredefinedMember{.Comment = "Validity Check",
+                       .Type =
+                           "static_assert(false, \"TMulticastInlineDelegate "
+                           "should be used with a function signature. "
+                           "Something might be wrong in the SDK-Generator.\")",
+                       .Name = "",
+                       .Offset = 0x0,
+                       .Size = 0x10,
+                       .ArrayDim = 0x0,
+                       .Alignment = 0x8,
+                       .bIsStatic = true,
+                       .bIsZeroSizeMember = true,
+                       .bIsBitField = false,
+                       .BitIndex = 0xFF},
+  };
 
-	/* TMulticastInlineDelegate */
-	PredefinedStruct TMulticastInlineDelegate = PredefinedStruct{
-		.CustomTemplateText = "template<typename FunctionSignature>",
-		.UniqueName = "TMulticastInlineDelegate", .Size = PropertySizes::MulticastInlineDelegateProperty, .Alignment = alignof(TArray<int>), .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
-	
-	TMulticastInlineDelegate.Properties =
-	{
-		PredefinedMember{
-			.Comment = "Validity Check",
-			.Type = "static_assert(false, \"TMulticastInlineDelegate should be used with a function signature. Something might be wrong in the SDK-Generator.\")", .Name = "", .Offset = 0x0, .Size = 0x10, .ArrayDim = 0x0, .Alignment = 0x8,
-			.bIsStatic = true, .bIsZeroSizeMember = true, .bIsBitField = false, .BitIndex = 0xFF
-		},
-	};
+  GenerateStruct(&TMulticastInlineDelegate, BasicHpp, BasicCpp, BasicHpp,
+                 AssertionsFile);
 
-	GenerateStruct(&TMulticastInlineDelegate, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  /* TMulticastInlineDelegate<Ret(Args...)> */
+  PredefinedStruct TMulticastInlineDelegateSpezialiation = PredefinedStruct{
+      .CustomTemplateText = "template<typename Ret, typename... Args>",
+      .UniqueName = "TMulticastInlineDelegate<Ret(Args...)>",
+      .Size = 0x0,
+      .Alignment = 0x1,
+      .bUseExplictAlignment = false,
+      .bIsFinal = false,
+      .bIsClass = true,
+      .bIsUnion = false,
+      .Super = nullptr};
 
-	/* TMulticastInlineDelegate<Ret(Args...)> */
-	PredefinedStruct TMulticastInlineDelegateSpezialiation = PredefinedStruct{
-		.CustomTemplateText = "template<typename Ret, typename... Args>",
-		.UniqueName = "TMulticastInlineDelegate<Ret(Args...)>", .Size = 0x0, .Alignment = 0x1, .bUseExplictAlignment = false, .bIsFinal = false, .bIsClass = true, .bIsUnion = false, .Super = nullptr
-	};
+  TMulticastInlineDelegateSpezialiation.Properties = {PredefinedMember{
+      .Comment = "NOT AUTO-GENERATED PROPERTY",
+      .Type = "TArray<FScriptDelegate>",
+      .Name = "InvocationList",
+      .Offset = static_cast<int32>(
+          PropertySizes::MulticastInlineDelegateProperty - sizeof(TArray<int>)),
+      .Size = sizeof(TArray<int>),
+      .ArrayDim = 0x1,
+      .Alignment = alignof(TArray<int>),
+      .bIsStatic = false,
+      .bIsZeroSizeMember = false,
+      .bIsBitField = false,
+      .BitIndex = 0xFF}};
 
-	TMulticastInlineDelegateSpezialiation.Properties =
-	{
-		PredefinedMember {
-			.Comment = "NOT AUTO-GENERATED PROPERTY",
-			.Type = "TArray<FScriptDelegate>", .Name = "InvocationList", .Offset = static_cast<int32>(PropertySizes::MulticastInlineDelegateProperty - sizeof(TArray<int>)), .Size = sizeof(TArray<int>), .ArrayDim = 0x1, .Alignment = alignof(TArray<int>),
-			.bIsStatic = false, .bIsZeroSizeMember = false, .bIsBitField = false, .BitIndex = 0xFF
-		}
-	};
+  GenerateStruct(&TMulticastInlineDelegateSpezialiation, BasicHpp, BasicCpp,
+                 BasicHpp, AssertionsFile);
 
-	GenerateStruct(&TMulticastInlineDelegateSpezialiation, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-
-
-	/* UE_ENUM_OPERATORS - enum flag operations */
-	BasicHpp <<
-		R"(
+  /* UE_ENUM_OPERATORS - enum flag operations */
+  BasicHpp <<
+      R"(
 #define UE_ENUM_OPERATORS(EEnumClassType)																													\
 																																							\
 inline constexpr EEnumClassType operator|(EEnumClassType Left, EEnumClassType Right)															 			\
@@ -6733,9 +8648,9 @@ inline bool operator&(EEnumClassType Left, EEnumClassType Right)																
 }
 )";
 
-	/* enum class EObjectFlags */
-	BasicHpp <<
-		R"(
+  /* enum class EObjectFlags */
+  BasicHpp <<
+      R"(
 enum class EObjectFlags : uint32
 {
 	NoFlags							= 0x00000000,
@@ -6778,10 +8693,9 @@ enum class EObjectFlags : uint32
 };
 )";
 
-
-	/* enum class EFunctionFlags */
-	BasicHpp <<
-		R"(
+  /* enum class EFunctionFlags */
+  BasicHpp <<
+      R"(
 enum class EFunctionFlags : uint32
 {
 	None							= 0x00000000,
@@ -6821,9 +8735,9 @@ enum class EFunctionFlags : uint32
 };
 )";
 
-	/* enum class EClassFlags */
-	BasicHpp <<
-		R"(
+  /* enum class EClassFlags */
+  BasicHpp <<
+      R"(
 enum class EClassFlags : uint32
 {
 	CLASS_None						= 0x00000000u,
@@ -6862,9 +8776,9 @@ enum class EClassFlags : uint32
 };
 )";
 
-	/* enum class EClassCastFlags */
-	BasicHpp <<
-		R"(
+  /* enum class EClassCastFlags */
+  BasicHpp <<
+      R"(
 enum class EClassCastFlags : uint64
 {
 	None = 0x0000000000000000,
@@ -6933,9 +8847,9 @@ enum class EClassCastFlags : uint64
 };
 )";
 
-	/* enum class EPropertyFlags */
-	BasicHpp <<
-		R"(
+  /* enum class EPropertyFlags */
+  BasicHpp <<
+      R"(
 enum class EPropertyFlags : uint64
 {
 	None								= 0x0000000000000000,
@@ -6999,8 +8913,8 @@ enum class EPropertyFlags : uint64
 };
 )";
 
-	/* enum class EClassCastFlags */
-	BasicHpp << R"(
+  /* enum class EClassCastFlags */
+  BasicHpp << R"(
 UE_ENUM_OPERATORS(EObjectFlags);
 UE_ENUM_OPERATORS(EFunctionFlags);
 UE_ENUM_OPERATORS(EClassFlags);
@@ -7008,31 +8922,28 @@ UE_ENUM_OPERATORS(EClassCastFlags);
 UE_ENUM_OPERATORS(EPropertyFlags);
 )";
 
+  /* Write Predefined Structs into Basic.hpp */
+  for (const PredefinedStruct &Predefined : PredefinedStructs) {
+    GenerateStruct(&Predefined, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
+  }
 
+  /* Cyclic dependencies-fixing helper classes */
 
-	/* Write Predefined Structs into Basic.hpp */
-	for (const PredefinedStruct& Predefined : PredefinedStructs)
-	{
-		GenerateStruct(&Predefined, BasicHpp, BasicCpp, BasicHpp, AssertionsFile);
-	}
-
-
-	/* Cyclic dependencies-fixing helper classes */
-
-	// Start Namespace 'CyclicDependencyFixupImpl'
-	BasicHpp <<
-		R"(
+  // Start Namespace 'CyclicDependencyFixupImpl'
+  BasicHpp <<
+      R"(
 namespace CyclicDependencyFixupImpl
 {
 )";
 
-	/*
-	* Implemenation node:
-	*	Maybe: when inheriting form TCylicStructFixup/TCyclicClassFixup use the aligned size, else use UnalignedSize
-	*/
+  /*
+   * Implemenation node:
+   *	Maybe: when inheriting form TCylicStructFixup/TCyclicClassFixup use the
+   * aligned size, else use UnalignedSize
+   */
 
-	/* TStructOrderFixup */
-	BasicHpp << R"(
+  /* TStructOrderFixup */
+  BasicHpp << R"(
 /*
 * A wrapper for a Byte-Array of padding, that allows for casting to the actual underlaiyng type. Used for undefined structs in cylic headers.
 */
@@ -7047,7 +8958,7 @@ public:
 	const UnderlayingStructType& GetTyped() const { return reinterpret_cast<const UnderlayingStructType&>(*this); }
 };
 )";
-	BasicHpp << R"(
+  BasicHpp << R"(
 /*
 * A wrapper for a Byte-Array of padding, that inherited from UObject allows for casting to the actual underlaiyng type and access to basic UObject functionality. For cyclic classes.
 */
@@ -7064,11 +8975,10 @@ public:
 
 )";
 
-	BasicHpp << "}\n\n";
-	// End Namespace 'CyclicDependencyFixupImpl'
+  BasicHpp << "}\n\n";
+  // End Namespace 'CyclicDependencyFixupImpl'
 
-
-	BasicHpp << R"(
+  BasicHpp << R"(
 template<typename UnderlayingStructType, int32 Size, int32 Align>
 using TStructCycleFixup = CyclicDependencyFixupImpl::TCylicStructFixup<UnderlayingStructType, Size, Align>;
 
@@ -7080,20 +8990,21 @@ template<typename UnderlayingClassType, int32 Size, int32 Align = 0x8>
 using TActorBasedCycleFixup = CyclicDependencyFixupImpl::TCyclicClassFixup<UnderlayingClassType, Size, Align, class AActor>;
 )";
 
-
-	WriteFileEnd(BasicHpp, EFileType::BasicHpp);
-	WriteFileEnd(BasicCpp, EFileType::BasicCpp);
+  WriteFileEnd(BasicHpp, EFileType::BasicHpp);
+  WriteFileEnd(BasicCpp, EFileType::BasicCpp);
 }
 
+/* See
+ * https://github.com/Fischsalat/UnrealContainers/blob/master/UnrealContainers/UnrealContainersNoAlloc.h
+ */
+void CppGenerator::GenerateUnrealContainers(StreamType &UEContainersHeader) {
+  WriteFileHead(UEContainersHeader, nullptr, EFileType::UnrealContainers,
+                "Container implementations with iterators. See "
+                "https://github.com/Fischsalat/UnrealContainers",
+                "#include <string>\n#include <stdexcept>\n#include "
+                "<iostream>\n#include <optional>");
 
-/* See https://github.com/Fischsalat/UnrealContainers/blob/master/UnrealContainers/UnrealContainersNoAlloc.h */
-void CppGenerator::GenerateUnrealContainers(StreamType& UEContainersHeader)
-{
-	WriteFileHead(UEContainersHeader, nullptr, EFileType::UnrealContainers, 
-		"Container implementations with iterators. See https://github.com/Fischsalat/UnrealContainers", "#include <string>\n#include <stdexcept>\n#include <iostream>\n#include <optional>");
-
-
-	UEContainersHeader << std::format(R"(
+  UEContainersHeader << std::format(R"(
 namespace UC
 {{
 	typedef int8_t  int8;
@@ -7110,9 +9021,10 @@ namespace UC
 	{}
 
 	/* UnrealString = std::basic_string<TCHAR>. Adapts to TCHAR — std::wstring or std::u16string. */
-	using UnrealString = std::basic_string<TCHAR>;)", SDKTCharAlias);
+	using UnrealString = std::basic_string<TCHAR>;)",
+                                    SDKTCharAlias);
 
-	UEContainersHeader << R"(
+  UEContainersHeader << R"(
 
 	/*
 	 * UTF-8 → TCHAR-string conversion. Handles 16-bit (UTF-16 + surrogates) and 32-bit (UTF-32) TCHAR.
@@ -7773,7 +9685,7 @@ namespace UC
 		inline operator const FString() const { return *reinterpret_cast<const FString*>(this); }
 	};)";
 
-	UEContainersHeader << R"(
+  UEContainersHeader << R"(
 	template<typename SparseArrayElementType>
 	class TSparseArray
 	{
@@ -8118,6 +10030,5 @@ namespace UC
 }
 )";
 
-	WriteFileEnd(UEContainersHeader, EFileType::UnrealContainers);
+  WriteFileEnd(UEContainersHeader, EFileType::UnrealContainers);
 }
-

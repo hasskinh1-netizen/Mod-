@@ -1,6 +1,10 @@
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <format>
 #include <thread>
-#include <chrono>
+#include <unordered_map>
+#include <vector>
 
 #include "Utils.h"
 
@@ -59,6 +63,320 @@ void Off::InSDK::ProcessEvent::InitPE(const int32 Index, const char* const Modul
 	LogInfo("PE-Offset: 0x%X", Off::InSDK::ProcessEvent::PEOffset);
 }
 
+namespace
+{
+	struct AddrRange
+	{
+		uintptr_t Start = 0;
+		uintptr_t End   = 0;
+	};
+
+	bool InRanges(uintptr_t Addr, const std::vector<AddrRange>& Ranges)
+	{
+		for (const AddrRange& R : Ranges)
+		{
+			if (Addr >= R.Start && Addr < R.End)
+				return true;
+		}
+		return false;
+	}
+
+	/* Verify that FuncAddr is a tiny read-only ARM64 leaf function (no calls,
+	 * no non-SP stores, all local branches stay inside the window, ends in RET).
+	 * Safe to invoke with a data pointer observed at its real callsites. */
+	bool IsSafePureLeafGetter(uintptr_t FuncAddr, uintptr_t TextStart, uintptr_t TextEnd)
+	{
+		if ((FuncAddr & 0x3u) != 0 || FuncAddr < TextStart || FuncAddr + 4 > TextEnd)
+			return false;
+
+		constexpr size_t MaxInsns = 64;
+		const uintptr_t WindowEnd = std::min(FuncAddr + MaxInsns * 4, TextEnd);
+		const size_t Count = (WindowEnd - FuncAddr) / 4;
+		const uint32_t* Code = reinterpret_cast<const uint32_t*>(FuncAddr);
+
+		for (size_t i = 0; i < Count; ++i)
+		{
+			const uint32_t Insn = Code[i];
+			const uintptr_t PC  = FuncAddr + i * 4;
+
+			/* RET / RETAA / RETAB */
+			if (Insn == 0xD65F03C0u || Insn == 0xD65F0AFFu || Insn == 0xD65F0BFFu)
+				return true;
+
+			/* Reject BL / BLR / BR / other indirect branches */
+			if ((Insn & 0xFC000000u) == 0x94000000u) return false;
+			if ((Insn & 0xFE000000u) == 0xD6000000u) return false;
+
+			/* Reject SVC / HVC / SMC / BRK / HLT */
+			if ((Insn & 0xFF000000u) == 0xD4000000u) return false;
+
+			/* System instructions: allow NOP / PACIBSP / AUTIBSP / BTI hints only */
+			if ((Insn & 0xFFC00000u) == 0xD5000000u)
+			{
+				if ((Insn & 0xFFFFF01Fu) != 0xD503201Fu)
+					return false;
+				continue;
+			}
+
+			/* Unconditional B: only allow local branch inside window */
+			if ((Insn & 0xFC000000u) == 0x14000000u)
+			{
+				const int32_t Imm26 = (static_cast<int32_t>(Insn) << 6) >> 6;
+				const uintptr_t Target = PC + (static_cast<intptr_t>(Imm26) << 2);
+				if (Target < FuncAddr || Target >= WindowEnd)
+					return false;
+				continue;
+			}
+
+			/* Conditional B.cond / CBZ / CBNZ: target must stay inside window */
+			if ((Insn & 0xFF000010u) == 0x54000000u || (Insn & 0x7E000000u) == 0x34000000u)
+			{
+				const int32_t Imm19 = (static_cast<int32_t>(Insn << 8)) >> 13;
+				const uintptr_t Target = PC + (static_cast<intptr_t>(Imm19) << 2);
+				if (Target < FuncAddr || Target >= WindowEnd)
+					return false;
+				continue;
+			}
+
+			/* TBZ / TBNZ: target must stay inside window */
+			if ((Insn & 0x7E000000u) == 0x36000000u)
+			{
+				const int32_t Imm14 = (static_cast<int32_t>(Insn << 13)) >> 18;
+				const uintptr_t Target = PC + (static_cast<intptr_t>(Imm14) << 2);
+				if (Target < FuncAddr || Target >= WindowEnd)
+					return false;
+				continue;
+			}
+
+			/* Load/Store group: bit27 == 1 && bit25 == 0 */
+			if ((Insn & 0x0A000000u) == 0x08000000u)
+			{
+				/* Reject load/store exclusive & LSE atomics */
+				if ((Insn & 0x3F000000u) == 0x08000000u)
+					return false;
+
+				const uint32_t Rn = (Insn >> 5) & 0x1Fu;
+
+				/* Load/store pair (LDP/STP): bit22 == 0 is store */
+				if ((Insn & 0x3A000000u) == 0x28000000u)
+				{
+					const bool bIsLoad = ((Insn >> 22) & 0x1u) != 0;
+					if (!bIsLoad && Rn != 31u)
+						return false;
+					continue;
+				}
+
+				/* Single-register load/store: opc == 0 (when V == 0) is store */
+				if ((Insn & 0x3A000000u) == 0x38000000u)
+				{
+					const bool bIsSimd = ((Insn >> 26) & 0x1u) != 0;
+					const uint32_t Opc = (Insn >> 22) & 0x3u;
+					const bool bIsStore = bIsSimd ? ((Opc & 1u) == 0) : (Opc == 0);
+					if (bIsStore && Rn != 31u)
+						return false;
+					continue;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/* Scan __TEXT,__text for `ADRP Xn, page; ADD X0, Xn, #off; [<=2 insns]; BL func`
+	 * where Data lies in __DATA/__DATA_DIRTY/__DATA_CONST and `func` is a pure
+	 * read-only leaf getter. Invoke top candidates to match LiveWorld (gWorldaddr/gWorldData)
+	 * and optionally LiveGNames (gNameaddr/gNameData). */
+	void DiscoverEncryptedGetters(uintptr_t LiveWorld, uintptr_t LiveGNames)
+	{
+		constexpr uintptr_t AddrMask = 0x0000FFFFFFFFFFFFULL;
+		const uintptr_t WantedWorld = LiveWorld & AddrMask;
+		const uintptr_t WantedNames = LiveGNames & AddrMask;
+		const bool bWantWorld = (WantedWorld != 0 && (Off::InSDK::World::GWorldFunc == 0 || Off::InSDK::World::GWorldData == 0));
+		const bool bWantNames = (WantedNames != 0 && (Off::InSDK::NameArray::GNameFunc == 0 || Off::InSDK::NameArray::GNameData == 0));
+
+		if (!bWantWorld && !bWantNames)
+			return;
+
+		const MachImageInfo Image = GetImageBaseAndSize(Settings::General::DefaultModuleName);
+		if (!Image.Header || !Image.Base)
+			return;
+
+		uintptr_t TextStart = 0;
+		uintptr_t TextEnd   = 0;
+		std::vector<AddrRange> DataRanges;
+
+		uintptr_t CmdPtr = reinterpret_cast<uintptr_t>(Image.Header + 1);
+		for (uint32_t i = 0; i < Image.Header->ncmds; ++i)
+		{
+			const auto* Cmd = reinterpret_cast<const struct load_command*>(CmdPtr);
+			if (Cmd->cmd == LC_SEGMENT_64)
+			{
+				const auto* Seg = reinterpret_cast<const struct segment_command_64*>(Cmd);
+				if (std::strcmp(Seg->segname, "__TEXT") == 0)
+				{
+					const auto* Secs = reinterpret_cast<const struct section_64*>(Seg + 1);
+					for (uint32_t s = 0; s < Seg->nsects; ++s)
+					{
+						if (std::strcmp(Secs[s].sectname, "__text") == 0)
+						{
+							TextStart = Secs[s].addr + static_cast<uintptr_t>(Image.Slide);
+							TextEnd   = TextStart + Secs[s].size;
+							break;
+						}
+					}
+				}
+				else if (std::strcmp(Seg->segname, "__DATA") == 0 ||
+				         std::strcmp(Seg->segname, "__DATA_DIRTY") == 0 ||
+				         std::strcmp(Seg->segname, "__DATA_CONST") == 0)
+				{
+					const uintptr_t Start = Seg->vmaddr + static_cast<uintptr_t>(Image.Slide);
+					DataRanges.push_back({ Start, Start + Seg->vmsize });
+				}
+			}
+			CmdPtr += Cmd->cmdsize;
+		}
+
+		if (!TextStart || TextEnd <= TextStart + 16 || DataRanges.empty())
+			return;
+
+		std::unordered_map<uint64_t, uint32_t> PairCounts;
+		PairCounts.reserve(4096);
+
+		const uint32_t* Code = reinterpret_cast<const uint32_t*>(TextStart);
+		const size_t TotalInsns = (TextEnd - TextStart) / 4;
+
+		for (size_t i = 0; i + 4 < TotalInsns; ++i)
+		{
+			const uint32_t I0 = Code[i];
+			/* ADRP Rd, #page */
+			if ((I0 & 0x9F000000u) != 0x90000000u)
+				continue;
+
+			const uint32_t I1 = Code[i + 1];
+			/* ADD X0, Rn, #imm12{, LSL #12} */
+			if ((I1 & 0xFF80001Fu) != 0x91000000u)
+				continue;
+
+			const uint32_t AdrpRd = I0 & 0x1Fu;
+			const uint32_t AddRn  = (I1 >> 5) & 0x1Fu;
+			if (AdrpRd != AddRn)
+				continue;
+
+			/* Look up to 3 instructions ahead for BL target */
+			uintptr_t FuncAddr = 0;
+			for (size_t k = 2; k <= 4 && (i + k) < TotalInsns; ++k)
+			{
+				const uint32_t Ik = Code[i + k];
+				if ((Ik & 0xFC000000u) == 0x94000000u)
+				{
+					const int32_t Imm26 = (static_cast<int32_t>(Ik) << 6) >> 6;
+					FuncAddr = (TextStart + (i + k) * 4) + (static_cast<intptr_t>(Imm26) << 2);
+					break;
+				}
+				/* Stop if X0 is written before BL */
+				if ((Ik & 0x1Fu) == 0u && (Ik & 0x9F000000u) == 0x90000000u)
+					break;
+			}
+
+			if (FuncAddr < TextStart || FuncAddr >= TextEnd)
+				continue;
+
+			const uintptr_t DataAddr = ASMUtils::ResolveADRL(TextStart + i * 4);
+			if (!InRanges(DataAddr, DataRanges))
+				continue;
+
+			const uint32_t FuncRVA = static_cast<uint32_t>(FuncAddr - Image.Base);
+			const uint32_t DataRVA = static_cast<uint32_t>(DataAddr - Image.Base);
+			const uint64_t Key = (static_cast<uint64_t>(FuncRVA) << 32) | static_cast<uint64_t>(DataRVA);
+			++PairCounts[Key];
+		}
+
+		struct Candidate
+		{
+			uint32_t FuncRVA;
+			uint32_t DataRVA;
+			uint32_t Count;
+		};
+
+		std::vector<Candidate> Candidates;
+		Candidates.reserve(PairCounts.size());
+		for (const auto& [Key, Count] : PairCounts)
+		{
+			if (Count >= 2)
+			{
+				Candidates.push_back({
+					static_cast<uint32_t>(Key >> 32),
+					static_cast<uint32_t>(Key & 0xFFFFFFFFu),
+					Count
+				});
+			}
+		}
+
+		std::sort(Candidates.begin(), Candidates.end(),
+			[](const Candidate& A, const Candidate& B) { return A.Count > B.Count; });
+
+		std::unordered_map<uint32_t, bool> LeafCache;
+		bool bFoundWorld = !bWantWorld;
+		bool bFoundNames = !bWantNames;
+
+		size_t Probed = 0;
+		constexpr size_t MaxProbes = 256;
+
+		for (const Candidate& C : Candidates)
+		{
+			if (bFoundWorld && bFoundNames)
+				break;
+			if (Probed >= MaxProbes)
+				break;
+
+			auto CacheIt = LeafCache.find(C.FuncRVA);
+			bool bSafe = false;
+			if (CacheIt != LeafCache.end())
+			{
+				bSafe = CacheIt->second;
+			}
+			else
+			{
+				bSafe = IsSafePureLeafGetter(Image.Base + C.FuncRVA, TextStart, TextEnd);
+				LeafCache.emplace(C.FuncRVA, bSafe);
+			}
+
+			if (!bSafe)
+				continue;
+
+			++Probed;
+			using GetterFn = uintptr_t(*)(uintptr_t);
+			const auto Fn = reinterpret_cast<GetterFn>(Image.Base + C.FuncRVA);
+			const uintptr_t Res = Fn(Image.Base + C.DataRVA);
+			const uintptr_t CleanRes = Res & AddrMask;
+
+			if (!bFoundWorld && CleanRes == WantedWorld)
+			{
+				Off::InSDK::World::GWorldFunc = static_cast<int32>(C.FuncRVA);
+				Off::InSDK::World::GWorldData = static_cast<int32>(C.DataRVA);
+				bFoundWorld = true;
+				LogSuccess("DiscoverEncryptedGetters: gWorldaddr=0x%lX gWorldData=0x%lX (hits=%u)",
+					static_cast<uintptr_t>(0x100000000ULL + C.FuncRVA),
+					static_cast<uintptr_t>(0x100000000ULL + C.DataRVA),
+					C.Count);
+			}
+			else if (!bFoundNames && CleanRes == WantedNames)
+			{
+				Off::InSDK::NameArray::GNameFunc = static_cast<int32>(C.FuncRVA);
+				Off::InSDK::NameArray::GNameData = static_cast<int32>(C.DataRVA);
+				bFoundNames = true;
+				LogSuccess("DiscoverEncryptedGetters: gNameaddr=0x%lX gNameData=0x%lX (hits=%u)",
+					static_cast<uintptr_t>(0x100000000ULL + C.FuncRVA),
+					static_cast<uintptr_t>(0x100000000ULL + C.DataRVA),
+					C.Count);
+			}
+		}
+
+		LogInfo("DiscoverEncryptedGetters: scanned %zu callsite pairs, probed %zu pure-leaf getters (world=%s, names=%s)",
+			Candidates.size(), Probed, bFoundWorld ? "ok" : "miss", bFoundNames ? "ok" : "miss");
+	}
+}
+
 /* UWorld */
 void Off::InSDK::World::InitGWorld()
 {
@@ -78,6 +396,12 @@ void Off::InSDK::World::InitGWorld()
 	 * GWorld slot that follows it. */
 	auto FindPointerInSegments = [](uintptr_t Target) -> void*
 	{
+		/* Same acceptance rule the reference ESP project uses for pointers
+		 * (IsValidAddress): compare the 48-bit address only, so slots that hold
+		 * a PAC-signed / tagged copy of the UWorld* / UEngine* are still found. */
+		constexpr uintptr_t AddrMask = 0x0000FFFFFFFFFFFFULL;
+		const uintptr_t Wanted = Target & AddrMask;
+
 		const char* const Segments[] = { "__DATA", "__DATA_DIRTY", "__DATA_CONST" };
 		for (const char* Segment : Segments)
 		{
@@ -88,15 +412,15 @@ void Off::InSDK::World::InitGWorld()
 			void* Result = nullptr;
 			Platform::IterateSectionWithCallback(Info, [&](void* Address) -> bool
 			{
-				if (*reinterpret_cast<uintptr_t*>(Address) != Target)
+				if ((*reinterpret_cast<uintptr_t*>(Address) & AddrMask) != Wanted)
 					return false;
 
 				/* GWorld is stable; GActiveLogWorld changes while loading. */
 				volatile uintptr_t* Slot = reinterpret_cast<volatile uintptr_t*>(Address);
-				const uintptr_t First = *Slot;
+				const uintptr_t First = *Slot & AddrMask;
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-				const uintptr_t Second = *Slot;
-				if (First != Target || Second != Target)
+				const uintptr_t Second = *Slot & AddrMask;
+				if (First != Wanted || Second != Wanted)
 					return false;
 
 				Result = Address;
@@ -169,6 +493,8 @@ void Off::InSDK::World::InitGWorld()
 
 	if (ViewportWorld != 0)
 	{
+		DiscoverEncryptedGetters(ViewportWorld, reinterpret_cast<uintptr_t>(NameArray::DEBUGGetGNames()));
+
 		if (void* Found = FindPointerInSegments(ViewportWorld))
 		{
 			Off::InSDK::World::GWorld = Platform::GetOffset(Found);

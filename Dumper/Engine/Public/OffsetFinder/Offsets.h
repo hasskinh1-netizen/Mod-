@@ -53,6 +53,10 @@ namespace Off
 			inline int32 ViewportWorld = 0x0;
 			inline uintptr_t LiveWorld = 0x0;
 
+			/* Encrypted/getter-wrapped GWorld pair (PUBG Mobile: gWorldaddr(gWorldData) -> UWorld*). */
+			inline int32 GWorldFunc = 0x0;
+			inline int32 GWorldData = 0x0;
+
 			void InitGWorld();
 		}
 
@@ -77,6 +81,8 @@ namespace Off
 		namespace NameArray
 		{
 			inline int32 GNames = 0x0;
+			inline int32 GNameFunc = 0x0;
+			inline int32 GNameData = 0x0;
 			inline int32 FNamePoolBlockOffsetBits = 0x0;
 			inline int32 FNameEntryStride = 0x0;
 		}
