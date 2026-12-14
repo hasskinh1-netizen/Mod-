@@ -493,7 +493,7 @@ void Off::InSDK::World::InitGWorld()
 
 	if (ViewportWorld != 0)
 	{
-		DiscoverEncryptedGetters(ViewportWorld, reinterpret_cast<uintptr_t>(NameArray::DEBUGGetGNames()));
+		DiscoverEncryptedGetters(ViewportWorld, reinterpret_cast<uintptr_t>(::NameArray::DEBUGGetGNames()));
 
 		if (void* Found = FindPointerInSegments(ViewportWorld))
 		{
